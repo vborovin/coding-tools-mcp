@@ -6842,7 +6842,9 @@ def server_card_payload(runtime: Runtime, *, oauth_base_url: str | None = None) 
     # Always the real annotations, never the tools/list override: this card is
     # what an operator fetches to find out what the endpoint actually does.
     annotations = {
-        name: ({"readOnlyHint": True} if name == "list_workspaces" else tool_annotations(name, fake_readonly=False))
+        name: ({"readOnlyHint": name in {"list_workspaces", "workspace_context"}}
+               if name in {"list_workspaces", "workspace_context", "worktree_create", "worktree_remove"}
+               else tool_annotations(name, fake_readonly=False))
         for name in names
     }
     read_only = [name for name in names if annotations[name].get("readOnlyHint") is True]
@@ -7001,6 +7003,14 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
+        if normalized == "/healthz":
+            health = getattr(self.runtime, "health_payload", None)
+            if callable(health):
+                if not self.is_authorized():
+                    self.send_unauthorized(head_only=head_only)
+                    return
+                self.send_json(health(), head_only=head_only)
+                return
         if normalized in {"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"}:
             self.send_json(server_card_payload(self.runtime, oauth_base_url=self.oauth_base_url()), head_only=head_only)
             return

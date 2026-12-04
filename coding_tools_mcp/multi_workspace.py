@@ -36,6 +36,7 @@ COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_
 CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
+    "worktree_pool", "managed_worktree_git_write", "managed_worktree",
     "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
     "shell_env_exclude", "shell_env_set",
 })
@@ -43,7 +44,7 @@ TOOLS = (
     "server_info", "check_exec_environment", "read_file", "list_dir", "list_files",
     "search_text", "apply_patch", "apply_changes", "exec_command", "write_stdin",
     "kill_command", "read_output", "git_status", "git_diff", "git_log", "git_show",
-    "git_blame", "view_image", "list_workspaces",
+    "git_blame", "view_image", "list_workspaces", "workspace_context", "worktree_create", "worktree_remove",
 )
 
 
@@ -83,6 +84,9 @@ class WorkspaceSpec:
     allow_cross_workspace_write: bool
     worktree_parent: str | None
     git_shared_write: bool
+    worktree_pool: Path | None
+    managed_worktree_git_write: bool
+    managed_worktree: bool
     mutation: WorkspaceMutationPolicy
     shell: ShellEnvPolicy
 
@@ -97,9 +101,10 @@ class MultiConfig:
     workspaces: dict[str, WorkspaceSpec]
 
     @classmethod
-    def load(cls, filename: Path) -> MultiConfig:
-        path = filename.resolve(strict=True)
-        with path.open("rb") as stream:
+    def load(cls, filename: Path, *, target_path: Path | None = None) -> MultiConfig:
+        source = filename.resolve(strict=True)
+        path = target_path.resolve() if target_path is not None else source
+        with source.open("rb") as stream:
             doc = tomllib.load(stream)
         _table(doc, frozenset({"server", "defaults", "workspaces"}), "TOML")
         server = _table(doc.get("server", {}), frozenset({
@@ -116,6 +121,7 @@ class MultiConfig:
             raise ValueError("hot_reload должен быть boolean, lazy_init поддерживает только true")
         defaults = _table(doc.get("defaults", {}), CONFIG_FIELDS - {
             "root", "description", "worktree_parent", "git_shared_write",
+            "worktree_pool", "managed_worktree_git_write", "managed_worktree",
         }, "defaults")
         raw = doc.get("workspaces")
         if not isinstance(raw, dict) or not raw:
@@ -149,12 +155,21 @@ class MultiConfig:
             cross = fields.get("allow_cross_workspace_write", False)
             parent = fields.get("worktree_parent")
             shared = fields.get("git_shared_write", False)
+            pool = _absolute(fields["worktree_pool"]) if "worktree_pool" in fields else None
+            managed_write = fields.get("managed_worktree_git_write", False)
+            managed = fields.get("managed_worktree", False)
+            if (type(managed_write) is not bool or type(managed) is not bool
+                or (pool is not None and parent is not None)
+                or (managed_write and (pool is None or mutation == "structured-only"))
+                or (managed and parent is None)):
+                raise ValueError(f"Некорректная политика managed worktree: {name}")
             if (type(cross) is not bool or type(shared) is not bool
                 or (parent is not None and (not isinstance(parent, str) or not NAME.fullmatch(parent)))
                 or (shared and (parent is None or mutation == "structured-only"))):
                 raise ValueError(f"Некорректная политика worktree: {name}")
             specs[name] = WorkspaceSpec(
                 root, description, mode, network, roots, read_roots, cross, parent, shared,
+                pool, managed_write, managed,
                 WorkspaceMutationPolicy(mutation, _strings(fields.get("write_paths", []), "write_paths")),
                 ShellEnvPolicy(
                     inherit,
@@ -175,10 +190,31 @@ class MultiConfig:
         if event_dir:
             private_dirs.append(Path(event_dir).expanduser().resolve())
         for name, spec in specs.items():
+            if spec.worktree_pool is not None:
+                pool = spec.worktree_pool
+                if any(_overlap(pool, item) for item in private_dirs) or any(
+                    item.is_relative_to(pool) for item in protected
+                ):
+                    raise ValueError(f"Каталог worktree {name} пересекает служебные данные MCP")
+                for other, target in specs.items():
+                    if target.worktree_pool is not None and other != name and _overlap(pool, target.worktree_pool):
+                        raise ValueError("Каталоги managed worktree пересекаются")
+                    if _overlap(pool, target.root) and not (
+                        target.managed_worktree and target.worktree_parent == name
+                        and target.root == pool / other
+                    ):
+                        raise ValueError(f"Каталог worktree {name} пересекает workspace {other}")
+                    if any(_overlap(pool, Path(item)) for item in target.exec_write_roots):
+                        raise ValueError(f"Каталог worktree {name} пересекает внешний каталог записи {other}")
             if spec.worktree_parent is not None:
                 parent = specs.get(spec.worktree_parent)
                 if parent is None or parent is spec or parent.worktree_parent is not None:
                     raise ValueError(f"Worktree {name}: нужен основной зарегистрированный репозиторий")
+                if spec.managed_worktree and (
+                    parent.worktree_pool is None or spec.root != parent.worktree_pool / name
+                    or spec.git_shared_write != parent.managed_worktree_git_write
+                ):
+                    raise ValueError(f"Некорректный managed worktree: {name}")
             if any(_overlap(spec.root, item) for item in private_dirs):
                 raise ValueError(f"Workspace {name} пересекает служебный каталог MCP")
             if any(item.is_relative_to(spec.root) for item in protected):
@@ -339,16 +375,19 @@ class MultiRuntime(Runtime):
         self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
         self._active_calls = 0
+        self._workspace_calls: dict[str, int] = {}
+        self._admin_busy: set[str] = set()
+        self._pending_removals: set[str] = set()
         self._root_ids: dict[str, tuple[int, int]] = {}
         self._closed = False
         self._reload_error: str | None = None
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
 
-    def _refresh(self) -> None:
-        # Изменение политики, удаление и переименование требуют перезапуска:
-        # нельзя уничтожить Runtime, пока команда или патч еще выполняется.
-        if not self.config.hot_reload:
+    def _refresh(self, *, retain_for: str | None = None) -> None:
+        # Удаление регистрации допустимо только после завершения операций и команд.
+        if not self.config.hot_reload or self._admin_busy:
             return
+        self._pending_removals.clear()
         try:
             candidate = MultiConfig.load(self.config.path)
             old = self.config
@@ -356,13 +395,34 @@ class MultiRuntime(Runtime):
                 old.host, old.port, old.default, old.hot_reload
             ):
                 raise ValueError("Изменение настроек сервера требует перезапуска")
-            for name, spec in old.workspaces.items():
-                if candidate.workspaces.get(name) != spec:
-                    raise ValueError(f"Изменение или удаление {name} требует перезапуска")
+            removed = old.workspaces.keys() - candidate.workspaces.keys()
+            for name in old.workspaces.keys() & candidate.workspaces.keys():
+                if candidate.workspaces[name] != old.workspaces[name]:
+                    raise ValueError(f"Изменение политики {name} требует перезапуска")
+            busy = [name for name in sorted(removed) if name == retain_for or self._workspace_busy(name)]
+            if busy:
+                self._pending_removals.update(removed)
+                raise ValueError("Удаление отложено, workspace занят: " + ", ".join(busy))
+            for name in removed:
+                runtime = self._runtimes.pop(name, None)
+                self._root_ids.pop(name, None)
+                if runtime is not None:
+                    runtime.close()
             self.config = candidate
             self._reload_error = None
         except (OSError, ValueError, RuntimeError) as exc:
             self._reload_error = str(exc)
+
+    def _workspace_busy(self, name: str) -> bool:
+        if self._workspace_calls.get(name, 0):
+            return True
+        runtime = self._runtimes.get(name)
+        if runtime is None:
+            return False
+        with runtime.commands_lock:
+            return bool(runtime.starting_commands or any(
+                command.process.poll() is None for command in runtime.commands.values()
+            ))
 
     def _runtime(self, name: str) -> Runtime:
         spec = self.config.workspaces[name]
@@ -391,12 +451,20 @@ class MultiRuntime(Runtime):
         self._root_ids[name] = identity
         return runtime
 
+    def health_payload(self) -> dict[str, Any]:
+        with self._lock:
+            self._refresh()
+            payload: dict[str, Any] = {"status": "ok", "workspaces": list(self.config.workspaces)}
+            if self._reload_error:
+                payload["warnings"] = [self._reload_error]
+            return payload
+
     def exposed_tool_names(self) -> list[str]:
         return list(TOOLS)
 
     def list_tools(self) -> dict[str, Any]:
         tools = []
-        for name in TOOLS[:-1]:
+        for name in TOOLS[:-4]:
             tool = tool_definition(name)
             tool["inputSchema"]["properties"]["workspace"] = {
                 "type": "string", "default": self.config.default,
@@ -410,6 +478,36 @@ class MultiRuntime(Runtime):
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         })
+        tools.append({
+            "name": "workspace_context",
+            "description": "Получить актуальные инструкции AGENTS.md и CLAUDE.md выбранного workspace.",
+            "inputSchema": {"type": "object", "properties": {
+                "workspace": {"type": "string", "default": self.config.default},
+            }, "additionalProperties": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        })
+        tools.extend([
+            {
+                "name": "worktree_create",
+                "description": "Создать и зарегистрировать worktree в разрешенном оператором каталоге родительского workspace.",
+                "inputSchema": {"type": "object", "properties": {
+                    "workspace": {"type": "string", "description": "Родительский workspace"},
+                    "name": {"type": "string", "pattern": NAME.pattern},
+                    "branch": {"type": "string", "minLength": 1},
+                    "start": {"type": "string", "default": "HEAD"},
+                    "description": {"type": "string", "default": ""},
+                }, "required": ["workspace", "name", "branch"], "additionalProperties": False},
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+            },
+            {
+                "name": "worktree_remove",
+                "description": "Удалить чистый, незанятый managed worktree и его регистрацию. Ветка сохраняется.",
+                "inputSchema": {"type": "object", "properties": {
+                    "workspace": {"type": "string", "description": "Имя managed worktree"},
+                }, "required": ["workspace"], "additionalProperties": False},
+                "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+            },
+        ])
         return {"tools": tools}
 
     def _instructions(self) -> str:
@@ -417,7 +515,7 @@ class MultiRuntime(Runtime):
         return (
             f"Multi-workspace MCP. Workspace по умолчанию: {self.config.default}. "
             "Вызовите list_workspaces, явно передавайте workspace при работе с проектом. "
-            "Перед изменениями прочитайте AGENTS.md выбранного проекта и вложенные инструкции. "
+            "Перед изменениями вызовите workspace_context или прочитайте AGENTS.md и вложенные инструкции. "
             "Идентификаторы команд привязаны к workspace. Общий выбор проекта между чатами отсутствует."
         )
 
@@ -442,15 +540,28 @@ class MultiRuntime(Runtime):
         context: RequestContext | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        if name in {"worktree_create", "worktree_remove"}:
+            return self._worktree_action(name, args)
         with self._lock:
             if self._closed:
                 raise JsonRpcError(-32603, "MCP завершает работу")
-            self._refresh()
+            # Последний poll команды должен успеть получить результат до закрытия Runtime.
+            retain = None
+            if name in {"write_stdin", "kill_command", "read_output"}:
+                try:
+                    retain = _route(self.config, name, dict(args))
+                except JsonRpcError:
+                    pass
+            self._refresh(retain_for=retain)
             if name == "list_workspaces":
                 if args:
                     raise JsonRpcError(-32602, "list_workspaces не принимает аргументы")
                 entries = [
-                    {"name": key, "description": spec.description, "is_default": key == self.config.default}
+                    {"name": key, "description": spec.description, "is_default": key == self.config.default,
+                     **({"worktree_parent": spec.worktree_parent, "managed_worktree": spec.managed_worktree}
+                        if spec.worktree_parent else {}),
+                     **({"worktree_creation_enabled": True} if spec.worktree_pool else {}),
+                     **({"state": "draining"} if key in self._pending_removals else {})}
                     for key, spec in self.config.workspaces.items()
                 ]
                 summary = "Workspace по умолчанию: " + self.config.default + "\n" + "\n".join(
@@ -466,6 +577,10 @@ class MultiRuntime(Runtime):
             if name not in TOOLS:
                 raise JsonRpcError(-32602, f"Unknown tool: {name}")
             selected = _route(self.config, name, args)
+            if selected in self._admin_busy:
+                return self._admin_failure("WORKSPACE_BUSY", "Идет операция с worktree", retryable=True)
+            if selected in self._pending_removals and name not in {"write_stdin", "kill_command", "read_output"}:
+                return self._admin_failure("WORKSPACE_DRAINING", "Workspace ожидает удаления", retryable=True)
             try:
                 runtime = self._runtime(selected)
             except (OSError, ValueError, RuntimeError, ToolFailure, subprocess.SubprocessError) as exc:
@@ -476,12 +591,86 @@ class MultiRuntime(Runtime):
                     },
                 }, is_error=True)
             self._active_calls += 1
+            self._workspace_calls[selected] = self._workspace_calls.get(selected, 0) + 1
         # Не держим блокировку реестра во время выполнения инструмента.
         try:
+            if name == "workspace_context":
+                if args:
+                    raise JsonRpcError(-32602, "Неизвестные аргументы workspace_context")
+                from .project_context import load_project_context
+
+                project = load_project_context(runtime.workspace.root)
+                return make_tool_result(name, {
+                    "ok": True, "workspace": selected, "summary": project.server_instructions(),
+                    "root_files": [item.path for item in project.root_files],
+                    "nested_files": list(project.nested_files), "warnings": list(project.warnings),
+                }, is_error=False)
             return _result(name, runtime.call_tool(name, args, context=context), selected)
         finally:
             with self._idle:
                 self._active_calls -= 1
+                self._workspace_calls[selected] -= 1
+                if not self._workspace_calls[selected]:
+                    del self._workspace_calls[selected]
+                self._idle.notify_all()
+
+    @staticmethod
+    def _admin_failure(code: str, message: str, *, retryable: bool = False) -> dict[str, Any]:
+        return make_tool_result("worktree", {
+            "ok": False, "error": {"code": code, "message": message,
+            "category": "runtime", "retryable": retryable, "details": {}},
+        }, is_error=True)
+
+    def _worktree_action(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        from .workspace_admin import remote_worktree
+
+        allowed = {"workspace", "name", "branch", "start", "description"} if name == "worktree_create" else {"workspace"}
+        required = {"workspace", "name", "branch"} if name == "worktree_create" else {"workspace"}
+        if set(args) - allowed or not required <= args.keys() or not all(isinstance(v, str) for v in args.values()):
+            raise JsonRpcError(-32602, "Некорректные аргументы worktree")
+        if not all(args[key] for key in required) or any(len(value) > 1024 or "\x00" in value for value in args.values()):
+            raise JsonRpcError(-32602, "Некорректные аргументы worktree")
+        selected = args["workspace"]
+        with self._lock:
+            if self._closed:
+                raise JsonRpcError(-32603, "MCP завершает работу")
+            if self._admin_busy:
+                return self._admin_failure("WORKSPACE_BUSY", "Другая операция worktree еще выполняется", retryable=True)
+            self._refresh()
+            if self._reload_error or not self.config.hot_reload:
+                return self._admin_failure("CONFIG_UNAVAILABLE", "Нужна актуальная конфигурация с hot_reload")
+            spec = self.config.workspaces.get(selected)
+            if spec is None:
+                raise JsonRpcError(-32602, "Неизвестный workspace")
+            if name == "worktree_create":
+                if spec.worktree_pool is None or not NAME.fullmatch(args["name"]):
+                    return self._admin_failure("WORKTREE_DENIED", "Создание worktree не разрешено оператором или неверное имя")
+                reserved = {selected, args["name"]}
+                if args["name"] in self.config.workspaces:
+                    return self._admin_failure("WORKSPACE_EXISTS", "Имя workspace уже зарегистрировано")
+            else:
+                if not spec.managed_worktree or spec.worktree_parent is None or selected == self.config.default:
+                    return self._admin_failure("WORKTREE_DENIED", "Удаление разрешено только для managed worktree")
+                reserved = {selected, spec.worktree_parent}
+            # Изменение общей .git не совмещаем с активными MCP-операциями других worktree.
+            parent_name = selected if name == "worktree_create" else spec.worktree_parent
+            reserved.update(key for key, entry in self.config.workspaces.items()
+                            if entry.worktree_parent == parent_name)
+            if any(self._workspace_busy(item) for item in reserved):
+                return self._admin_failure("WORKSPACE_BUSY", "Workspace занят вызовом или командой", retryable=True)
+            snapshot = self.config
+            self._admin_busy.update(reserved)
+            self._active_calls += 1
+        try:
+            payload = remote_worktree(snapshot, name, args)
+            return make_tool_result(name, payload, is_error=False)
+        except (OSError, ValueError, RuntimeError, ToolFailure, subprocess.SubprocessError) as exc:
+            return self._admin_failure("WORKTREE_FAILED", str(exc))
+        finally:
+            with self._idle:
+                self._admin_busy.clear()
+                self._active_calls -= 1
+                self._refresh()
                 self._idle.notify_all()
 
     def close(self) -> None:

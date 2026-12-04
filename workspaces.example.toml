@@ -23,3 +23,7 @@ description = "Другой репозиторий"
 # exec_allow_roots = ["/path/to/toolchain"]
 # Только для явных каталогов сборки внутри другого workspace:
 # allow_cross_workspace_write = true
+
+# Для автономного создания worktree через MCP оператор заранее создает отдельный каталог:
+# worktree_pool = "/path/to/other-worktrees"
+# managed_worktree_git_write = true

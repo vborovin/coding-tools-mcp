@@ -1,4 +1,4 @@
-"""Локальное администрирование. Не публикуется как MCP-инструмент."""
+"""Локальное и ограниченное удаленное администрирование workspace."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def _staged(path: Path, document: dict[str, Any]) -> Iterator[Path]:
             stream.write(_toml(document))
             stream.flush()
             os.fsync(stream.fileno())
-        MultiConfig.load(temporary)
+        MultiConfig.load(temporary, target_path=path)
         yield temporary
     finally:
         temporary.unlink(missing_ok=True)
@@ -123,11 +123,10 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
             with _staged(path, document) as staged:
                 os.replace(staged, path)
         elif args.action == "remove":
-            # Удаление регистрации не удаляет файлы и разрешено только offline.
-            with config_lock(path, "serve", blocking=False):
-                _delete_entry(args.name, config, entries)
-                with _staged(path, document) as staged:
-                    os.replace(staged, path)
+            # Удаляем только регистрацию. Runtime сам проверяет активные операции.
+            _delete_entry(args.name, config, entries)
+            with _staged(path, document) as staged:
+                os.replace(staged, path)
         elif args.action == "worktree-add":
             _new_name(args.name, entries)
             parent = config.workspaces.get(args.parent)
@@ -141,15 +140,21 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
             _git(parent.root, "check-ref-format", "--branch", args.branch)
             commit = _git(parent.root, "rev-parse", "--verify", args.start + "^{commit}").strip()
             inherited = {key: value for key, value in entries[args.parent].items()
-                         if key not in {"root", "description", "worktree_parent", "git_shared_write"}}
+                         if key not in {"root", "description", "worktree_parent", "git_shared_write",
+                                        "worktree_pool", "managed_worktree_git_write", "managed_worktree"}}
             entries[args.name] = {
                 **inherited, "root": str(root), "description": args.description or f"Worktree {args.branch}",
                 "worktree_parent": args.parent, "git_shared_write": args.git_shared_write,
             }
+            # Не наследуем абсолютный target основного рабочего дерева.
+            env_set = dict(parent.shell.set)
+            if "CARGO_TARGET_DIR" in env_set:
+                env_set["CARGO_TARGET_DIR"] = str(root / "target")
+                entries[args.name]["shell_env_set"] = env_set
             with _staged(path, document) as staged:
                 _git(parent.root, "worktree", "add", "-b", args.branch, "--", str(root), commit)
                 try:
-                    linked_git_dir(MultiConfig.load(staged), args.name)
+                    linked_git_dir(MultiConfig.load(staged, target_path=path), args.name)
                     os.replace(staged, path)
                 except BaseException:
                     # Не удаляем пользовательские изменения и не удаляем ветку.
@@ -222,3 +227,142 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+def _managed_git(root: Path, common: Path, child: Path, scratch: Path, *args: str,
+                 remove: bool = False, allow_missing: bool = False) -> str:
+    """Фиксированные Git-операции под Landlock, без глобального Git config."""
+    import shlex
+    import shutil
+    from .server import (
+        LANDLOCK_ACCESS_FS_REMOVE_DIR, add_landlock_path, guard_allow_roots,
+        landlock_abi_version, landlock_exec_argv, open_landlock_ruleset,
+    )
+
+    if landlock_abi_version() < 3:
+        raise ValueError("Для managed worktree нужен Landlock ABI >= 3")
+    git = shutil.which("git", path=os.defpath + ":/usr/local/bin")
+    if git is None:
+        raise ValueError("Git не найден")
+    env = {
+        "PATH": os.defpath + ":/usr/local/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C",
+    }
+    fd = open_landlock_ruleset(
+        root, guard_allow_roots(()), write_roots=[common, child, scratch], workspace_writable=False,
+    )
+    try:
+        if remove:
+            # Право удалить корневой каталог, без записи файлов в соседних worktree.
+            add_landlock_path(fd, child.parent, LANDLOCK_ACCESS_FS_REMOVE_DIR)
+        argv = [git, "-C", str(root), "-c", "core.hooksPath=/dev/null",
+                "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+                "-c", "protocol.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args]
+        result = subprocess.run(
+            landlock_exec_argv(fd, shlex.join(argv)), cwd=root, env=env, pass_fds=(fd,),
+            capture_output=True, text=True, timeout=180,
+        )
+        if result.returncode != 0 and not (allow_missing and result.returncode == 1):
+            raise ValueError(f"Git: {result.stderr.strip()[:2000] or result.returncode}")
+        return result.stdout
+    finally:
+        os.close(fd)
+
+
+def remote_worktree(snapshot: MultiConfig, action: str, args: dict[str, str]) -> dict[str, Any]:
+    """Администрирование только заранее разрешенных рабочих деревьев."""
+    from .multi_workspace import _git_path
+    from .server import runtime_parent_root
+
+    path = snapshot.path
+    with config_lock(path, "edit"):
+        config = MultiConfig.load(path)
+        if config != snapshot:
+            raise ValueError("Конфигурация изменилась; повторите операцию")
+        with path.open("rb") as stream:
+            document = tomllib.load(stream)
+        entries = document["workspaces"]
+        create = action == "worktree_create"
+        name = args["name"] if create else args["workspace"]
+        parent_name = args["workspace"] if create else config.workspaces[name].worktree_parent
+        if parent_name is None:
+            raise ValueError("Нет родительского workspace")
+        parent = config.workspaces[parent_name]
+        pool = parent.worktree_pool
+        if pool is None or pool.resolve(strict=True) != pool or not pool.is_dir():
+            raise ValueError("Каталог managed worktree не настроен или изменился")
+        child = pool / name
+        common = parent.root / ".git"
+        if (parent.root.resolve(strict=True) != parent.root
+            or _git_path(parent.root, "--git-common-dir") != common
+            or _git_path(parent.root, "--show-toplevel") != parent.root
+            or common.is_symlink() or not common.is_dir()):
+            raise ValueError("Нужен обычный основной Git-репозиторий")
+        runtime_root = runtime_parent_root()
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="worktree-admin-", dir=runtime_root) as tmp:
+            scratch = Path(tmp)
+            if create:
+                _new_name(name, entries)
+                branch = args["branch"]
+                start = args.get("start", "HEAD")
+                if branch.startswith("-") or start.startswith("-") or not start:
+                    raise ValueError("Некорректная ветка или ревизия")
+                if child.exists() or child.is_symlink():
+                    raise ValueError("Каталог worktree уже существует")
+                inherited = {key: value for key, value in entries[parent_name].items()
+                             if key not in {"root", "description", "worktree_parent", "git_shared_write",
+                                            "worktree_pool", "managed_worktree_git_write", "managed_worktree"}}
+                env_set = dict(parent.shell.set)
+                if "CARGO_TARGET_DIR" in env_set:
+                    env_set["CARGO_TARGET_DIR"] = str(child / "target")
+                    inherited["shell_env_set"] = env_set
+                entries[name] = {
+                    **inherited, "root": str(child),
+                    "description": args.get("description") or f"Worktree {branch}",
+                    "worktree_parent": parent_name, "managed_worktree": True,
+                    "git_shared_write": parent.managed_worktree_git_write,
+                }
+                with _staged(path, document) as staged:
+                    child.mkdir(mode=0o700)
+                    added = False
+                    try:
+                        def git(*argv: str, allow_missing: bool = False) -> str:
+                            return _managed_git(parent.root, common, child, scratch, *argv,
+                                                allow_missing=allow_missing)
+
+                        if git("config", "--get-regexp", r"^filter\.", allow_missing=True):
+                            raise ValueError("Managed worktree не поддерживает внешние Git filters")
+                        git("check-ref-format", "--branch", branch)
+                        commit = git("rev-parse", "--verify", "--end-of-options", start + "^{commit}").strip()
+                        git("worktree", "add", "-b", branch, "--", str(child), commit)
+                        added = True
+                        linked_git_dir(MultiConfig.load(staged, target_path=path), name)
+                        os.replace(staged, path)
+                    except BaseException:
+                        # Ветку не удаляем. При ошибке оставляем данные, которые нельзя безопасно убрать.
+                        try:
+                            if added:
+                                _managed_git(parent.root, common, child, scratch,
+                                             "worktree", "remove", "--", str(child), remove=True)
+                            else:
+                                child.rmdir()
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            pass
+                        raise
+                return {"ok": True, "workspace": name, "root": str(child), "branch": branch,
+                        "summary": f"Создан и зарегистрирован workspace {name} ({branch})"}
+            spec = config.workspaces[name]
+            if not spec.managed_worktree or spec.root != child or linked_git_dir(config, name) != common:
+                raise ValueError("Нельзя удалить незарегистрированное или чужое рабочее дерево")
+            _delete_entry(name, config, entries)
+            with _staged(path, document) as staged:
+                if _managed_git(child, common, child, scratch, "config", "--get-regexp",
+                                r"^filter\.", allow_missing=True):
+                    raise ValueError("Managed worktree не поддерживает внешние Git filters")
+                # Git проверяет изменения и не удаляет ветку. --force не используется.
+                _managed_git(parent.root, common, child, scratch,
+                             "worktree", "remove", "--", str(child), remove=True)
+                os.replace(staged, path)
+            return {"ok": True, "workspace": name, "root": str(child),
+                    "summary": f"Удален managed worktree {name}; ветка сохранена"}

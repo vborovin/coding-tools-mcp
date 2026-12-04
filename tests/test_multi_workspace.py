@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from coding_tools_mcp.multi_workspace import MultiConfig, MultiRuntime, _result
-from coding_tools_mcp.server import JsonRpcError, RuntimePolicy, ShellEnvPolicy
+from coding_tools_mcp.server import (JsonRpcError, RuntimePolicy, ShellEnvPolicy, landlock_abi_version,
+                                    server_card_payload, dispatch_rpc)
 
 
 class MultiWorkspaceTests(unittest.TestCase):
@@ -14,6 +17,9 @@ class MultiWorkspaceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        env = patch.dict(os.environ, {"CODING_TOOLS_MCP_RUNTIME_ROOT": str(self.root / "runtime")})
+        env.start()
+        self.addCleanup(env.stop)
         self.config = self.root / "workspaces.toml"
         for name in ("a", "b", "c"):
             path = self.root / name
@@ -42,16 +48,93 @@ class MultiWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.runtime.call_tool("read_file", {"path": "sample.txt"})["structuredContent"]["content"].strip(), "a")
         self.assertIsNot(self.runtime._runtimes["a"].command_manager, self.runtime._runtimes["b"].command_manager)
 
-    def test_hot_add_and_reject_removal(self) -> None:
+    def test_multi_protocol_catalog_and_card(self) -> None:
+        init = dispatch_rpc(self.runtime, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}},
+        })
+        self.assertIn("workspace_context", init["result"]["instructions"])
+        result = dispatch_rpc(self.runtime, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+        })
+        tools = {item["name"]: item for item in result["result"]["tools"]}
+        self.assertIn("worktree_create", tools)
+        self.assertTrue(tools["workspace_context"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["worktree_remove"]["annotations"]["destructiveHint"])
+        card = server_card_payload(self.runtime)
+        self.assertIn("worktree_remove", card["tools"]["readOnlyHintFalse"])
+        self.assertIn("workspace_context", card["tools"]["readOnlyHintTrue"])
+        self.assertEqual(self.runtime.health_payload(), {"status": "ok", "workspaces": ["a", "b"]})
+
+    def test_hot_add_and_remove(self) -> None:
         before = self.runtime.list_tools()
         self.write_config(("a", "b", "c"))
         listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
         self.assertEqual([item["name"] for item in listing["workspaces"]], ["a", "b", "c"])
         self.assertEqual(before, self.runtime.list_tools())
+        self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
         self.write_config(("a", "c"))
         listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+        self.assertNotIn("b", [item["name"] for item in listing["workspaces"]])
+        self.assertNotIn("b", self.runtime._runtimes)
+        self.assertTrue((self.root / "b").is_dir())
+
+    def test_busy_removal_is_deferred(self) -> None:
+        from unittest.mock import patch
+        from threading import Event
+
+        self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        runtime = self.runtime._runtimes["b"]
+        entered, release = Event(), Event()
+        original = runtime.call_tool
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return original(*args, **kwargs)
+
+        with patch.object(runtime, "call_tool", side_effect=blocked), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.runtime.call_tool, "read_file", {"workspace": "b", "path": "sample.txt"})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.write_config(("a",))
+                listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+                self.assertTrue(listing["warnings"])
+                self.assertIn("b", self.runtime.config.workspaces)
+            finally:
+                release.set()
+            self.assertFalse(future.result()["isError"])
+        self.runtime.call_tool("list_workspaces", {})
+        self.assertNotIn("b", self.runtime.config.workspaces)
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_background_command_keeps_workspace_until_poll(self) -> None:
+        started = self.runtime.call_tool("exec_command", {
+            "workspace": "b", "cmd": "sleep 20", "yield_time_ms": 0, "timeout_ms": 30000,
+        })["structuredContent"]
+        self.assertEqual(started["status"], "running", started)
+        command_id = started["command_id"]
+        self.write_config(("a",))
+        listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
         self.assertTrue(listing["warnings"])
-        self.assertIn("b", [item["name"] for item in listing["workspaces"]])
+        self.assertEqual(next(item for item in listing["workspaces"] if item["name"] == "b")["state"], "draining")
+        denied = self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        self.assertEqual(denied["structuredContent"]["error"]["code"], "WORKSPACE_DRAINING")
+        result = self.runtime.call_tool("kill_command", {"command_id": command_id})["structuredContent"]
+        self.assertTrue(result["ok"], result)
+        self.runtime.call_tool("list_workspaces", {})
+        self.assertNotIn("b", self.runtime.config.workspaces)
+
+    def test_context_is_fresh_and_scoped(self) -> None:
+        (self.root / "a" / "AGENTS.md").write_text("only-a", encoding="utf-8")
+        (self.root / "b" / "AGENTS.md").write_text("only-b", encoding="utf-8")
+        result = self.runtime.call_tool("workspace_context", {"workspace": "b"})["structuredContent"]
+        self.assertIn("only-b", result["summary"])
+        self.assertNotIn("only-a", result["summary"])
+        (self.root / "b" / "AGENTS.md").write_text("updated-b", encoding="utf-8")
+        result = self.runtime.call_tool("workspace_context", {"workspace": "b"})["structuredContent"]
+        self.assertIn("updated-b", result["summary"])
 
     def test_unavailable_workspace_does_not_break_other(self) -> None:
         (self.root / "b").rename(self.root / "missing")
