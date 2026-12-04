@@ -14,7 +14,64 @@ import tomllib
 from pathlib import Path
 from typing import Any, Iterator
 
-from .multi_workspace import MultiConfig, NAME, WorkspaceSpec, linked_git_dir
+from .multi_workspace import (
+    CONFIG_FIELDS, MultiConfig, NAME, WorkspaceSpec, linked_git_dir, shared_cargo_target,
+)
+
+
+PRESET_FIELDS = CONFIG_FIELDS - {"root", "worktree_parent", "git_shared_write", "managed_worktree"}
+PRESET_TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _load_presets(path: Path) -> dict[str, dict[str, Any]]:
+    with path.open("rb") as stream:
+        document = tomllib.load(stream)
+    if set(document) != {"presets"} or not isinstance(document["presets"], dict):
+        raise ValueError("Файл пресетов должен содержать только таблицу presets")
+    presets = document["presets"]
+    for name, fields in presets.items():
+        if not NAME.fullmatch(name) or not isinstance(fields, dict) or set(fields) - PRESET_FIELDS:
+            raise ValueError(f"Некорректный пресет: {name}")
+    return presets
+
+
+def _expand_preset(value: Any, variables: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name not in variables:
+                raise ValueError(f"Неизвестная переменная пресета: {name}")
+            return variables[name]
+        return PRESET_TOKEN.sub(replace, value)
+    if isinstance(value, list):
+        return [_expand_preset(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {key: _expand_preset(item, variables) for key, item in value.items()}
+    return value
+
+
+def _preset_path(path: Path, args: argparse.Namespace) -> Path:
+    return args.presets_file.expanduser() if args.presets_file else path.with_name("presets.toml")
+
+
+def _prepare_directories(spec: WorkspaceSpec) -> list[Path]:
+    # Не создавать каталоги чтения: их отсутствие означает ошибку настройки.
+    for entry in spec.exec_allow_roots:
+        if not Path(entry).is_dir():
+            raise ValueError(f"Недоступен каталог чтения: {entry}")
+    required = [Path(item) for item in spec.exec_write_roots]
+    if spec.worktree_pool is not None:
+        required.append(spec.worktree_pool)
+    if spec.worktree_target_policy == "shared":
+        required.append(shared_cargo_target(spec))
+    missing: list[Path] = []
+    for directory in dict.fromkeys(required):
+        if directory.is_dir():
+            continue
+        if directory.exists():
+            raise ValueError(f"Вместо каталога существует файл: {directory}")
+        missing.append(directory)
+    return missing
 
 
 @contextlib.contextmanager
@@ -111,8 +168,6 @@ def _worktree_settings(
     parent: WorkspaceSpec, raw: dict[str, Any], root: Path,
 ) -> dict[str, Any]:
     """Единое наследование политики при создании через CLI и MCP."""
-    from .multi_workspace import shared_cargo_target
-
     inherited = {key: value for key, value in raw.items()
                  if key not in {"root", "description", "worktree_parent", "git_shared_write",
                                 "worktree_pool", "managed_worktree_git_write", "managed_worktree",
@@ -142,10 +197,37 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
             root = Path(args.root).expanduser().resolve(strict=True)
             if not root.is_dir():
                 raise ValueError("Workspace должен быть директорией")
-            entries[args.name] = {"root": str(root), "description": args.description}
+            fields: dict[str, Any] = {}
+            if args.preset:
+                presets = _load_presets(_preset_path(path, args))
+                if args.preset not in presets:
+                    raise ValueError(f"Неизвестный пресет: {args.preset}")
+                fields = _expand_preset(presets[args.preset], {
+                    "root": str(root), "name": args.name, "home": str(Path.home()),
+                })
+            fields["root"] = str(root)
+            if args.description is not None:
+                fields["description"] = args.description
+            else:
+                fields.setdefault("description", "")
+            entries[args.name] = fields
             if args.permission_mode:
                 entries[args.name]["permission_mode"] = args.permission_mode
             with _staged(path, document) as staged:
+                spec = MultiConfig.load(staged, target_path=path).workspaces[args.name]
+                missing = _prepare_directories(spec)
+                if missing and not args.prepare:
+                    raise ValueError("Сначала создайте каталоги или укажите --prepare: "
+                                     + ", ".join(map(str, missing)))
+                if args.dry_run:
+                    print("# Эффективная запись с учетом defaults")
+                    effective = {**document.get("defaults", {}), **fields}
+                    print(_toml({"workspaces": {args.name: effective}}).rstrip())
+                    for directory in missing:
+                        print(f"# Будет создан каталог: {directory}")
+                    return
+                for directory in missing:
+                    directory.mkdir(parents=True, exist_ok=True)
                 os.replace(staged, path)
         elif args.action == "remove":
             # Удаляем только регистрацию. Runtime сам проверяет активные операции.
@@ -204,11 +286,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
     sub.add_parser("validate")
+    presets = sub.add_parser("presets")
+    presets.add_argument("--presets-file", type=Path)
     add = sub.add_parser("add")
     add.add_argument("name")
-    add.add_argument("root")
-    add.add_argument("--description", default="")
+    add.add_argument("root", nargs="?", default=".")
+    add.add_argument("--description")
     add.add_argument("--permission-mode", choices=("safe", "trusted"))
+    add.add_argument("--preset")
+    add.add_argument("--presets-file", type=Path)
+    add.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
+    add.add_argument("--dry-run", action="store_true", help="Проверить и показать новую запись без ее регистрации")
     remove = sub.add_parser("remove")
     remove.add_argument("name")
     worktree = sub.add_parser("worktree-add")
@@ -229,6 +317,9 @@ def main(argv: list[str] | None = None) -> int:
             for name, spec in config.workspaces.items():
                 suffix = " (default)" if name == config.default else ""
                 print(f"{name}{suffix}\t{spec.root}\t{spec.description}")
+        elif args.action == "presets":
+            for name in sorted(_load_presets(_preset_path(path, args))):
+                print(name)
         elif args.action == "validate":
             for name, spec in config.workspaces.items():
                 if not spec.root.is_dir():
@@ -237,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             print("Конфигурация валидна")
         else:
             _edit(path, args)
-            print("Конфигурация обновлена")
+            if not getattr(args, "dry_run", False):
+                print("Конфигурация обновлена")
         return 0
     except subprocess.CalledProcessError as exc:
         print(f"ERROR: git завершился с кодом {exc.returncode}: {exc.stderr}", file=sys.stderr)

@@ -45,6 +45,97 @@ class WorkspaceAdminTests(unittest.TestCase):
         self.assertTrue(other.is_dir())
         self.assertNotIn("other", MultiConfig.load(self.config).workspaces)
 
+    def test_preset_dry_run_prepare_and_hot_add(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        cache = self.root / "shared"
+        pool = self.root / "other-pool"
+        preset = self.root / "presets.toml"
+        preset.write_text(
+            '[presets.rust]\n'
+            'description = "Rust"\n'
+            'permission_mode = "safe"\n'
+            f'exec_write_roots = ["{cache}"]\n'
+            f'worktree_pool = "{self.root}/{{name}}-pool"\n'
+            'managed_worktree_git_write = true\n'
+            'worktree_target_policy = "shared"\n'
+            '[presets.rust.shell_env_set]\n'
+            f'CARGO_HOME = "{cache}"\n'
+            'CARGO_TARGET_DIR = "{root}/target"\n'
+            'TEST_HOME = "{home}"\n',
+            encoding="utf-8",
+        )
+        original = self.config.read_bytes()
+        runtime = MultiRuntime(MultiConfig.load(self.config), RuntimePolicy("safe", ShellEnvPolicy(), False))
+        self.addCleanup(runtime.close)
+        with config_lock(self.config, "serve"):
+            self.assertEqual(self.cli("presets"), 0)
+            self.assertEqual(self.cli("add", "other", str(other), "--preset", "rust"), 2)
+            self.assertEqual(self.cli("add", "other", str(other), "--preset", "rust",
+                                      "--prepare", "--dry-run"), 0)
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertFalse(cache.exists())
+            self.assertFalse(pool.exists())
+            self.assertFalse((other / "target").exists())
+            self.assertEqual(self.cli("add", "other", str(other), "--preset", "rust",
+                                      "--description", "Custom", "--permission-mode", "trusted",
+                                      "--prepare"), 0)
+            result = runtime.call_tool("list_workspaces", {})
+            self.assertFalse(result["isError"], result)
+            spec = runtime.config.workspaces["other"]
+            self.assertEqual(spec.description, "Custom")
+            self.assertEqual(spec.permission_mode, "trusted")
+            self.assertEqual(spec.shell.set["CARGO_HOME"], str(cache))
+            self.assertEqual(spec.shell.set["CARGO_TARGET_DIR"], str(other / "target"))
+            self.assertEqual(spec.shell.set["TEST_HOME"], str(Path.home()))
+            self.assertTrue(spec.managed_worktree_git_write)
+            self.assertEqual(spec.worktree_pool, pool)
+            self.assertTrue(cache.is_dir())
+            self.assertTrue(pool.is_dir())
+            self.assertTrue((other / "target").is_dir())
+            preset.write_text('[presets.rust]\npermission_mode = "safe"\n', encoding="utf-8")
+            self.assertEqual(MultiConfig.load(self.config).workspaces["other"], spec)
+
+    def test_invalid_preset_does_not_change_config_or_create_directories(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        missing = self.root / "missing"
+        preset = self.root / "custom.toml"
+        original = self.config.read_bytes()
+        for body in (
+            'root = "{root}"\n',
+            'worktree_parent = "main"\n',
+            'description = "{unknown}"\n',
+            f'exec_allow_roots = ["{missing}"]\nworktree_pool = "{self.root}/pool"\n',
+            f'exec_write_roots = ["{self.repo}"]\nworktree_pool = "{self.root}/pool"\n',
+        ):
+            with self.subTest(body=body):
+                preset.write_text("[presets.custom]\n" + body, encoding="utf-8")
+                self.assertEqual(self.cli("add", "other", str(other), "--preset", "custom",
+                                          "--presets-file", str(preset), "--prepare"), 2)
+                self.assertEqual(self.config.read_bytes(), original)
+                self.assertFalse(missing.exists())
+                self.assertFalse((self.root / "pool").exists())
+        preset.write_text("[presets.custom]\n", encoding="utf-8")
+        self.assertEqual(self.cli("add", "other", str(other), "--preset", "unknown",
+                                  "--presets-file", str(preset)), 2)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_add_from_current_directory(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        cwd = Path.cwd()
+        try:
+            os.chdir(other)
+            self.assertEqual(self.cli("add", "other"), 0)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(MultiConfig.load(self.config).workspaces["other"].root, other)
+
+    def test_example_presets_are_loadable(self) -> None:
+        example = Path(__file__).resolve().parents[1] / "presets.example.toml"
+        self.assertEqual(self.cli("presets", "--presets-file", str(example)), 0)
+
     def test_worktree_lifecycle_dirty_refused(self) -> None:
         worktree = self.root / "task"
         with config_lock(self.config, "serve"):
