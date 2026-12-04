@@ -1,0 +1,20 @@
+# Хранить рабочий TOML вне всех зарегистрированных репозиториев.
+[server]
+host = "127.0.0.1"
+port = 8777
+default_workspace = "main"
+hot_reload = true
+lazy_init = true
+
+[defaults]
+permission_mode = "safe"
+shell_env_inherit = "core"
+
+[workspaces.main]
+root = "/path/to/main"
+description = "Основной репозиторий"
+
+[workspaces.other]
+root = "/path/to/other"
+description = "Другой репозиторий"
+# exec_write_roots = ["/path/to/build-cache"]

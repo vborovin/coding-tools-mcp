@@ -1574,6 +1574,8 @@ class Runtime:
         workspace_mutation: WorkspaceMutationPolicy | None = None,
         transport: str = "stdio",
         command_manager: WorkspaceCommandManager | None = None,
+        exec_write_roots: tuple[str, ...] | None = None,
+        event_log_dir: Path | None = None,
     ) -> None:
         self.workspace = Workspace(workspace)
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
@@ -1595,7 +1597,7 @@ class Runtime:
             )
         self.permission_mode = permission_mode
         self.capabilities = PERMISSION_MODE_CAPABILITIES[permission_mode]
-        self._exec_write_roots = self._resolve_exec_write_roots()
+        self._exec_write_roots = self._resolve_exec_write_roots(exec_write_roots)
         self.dangerously_skip_all_permissions = self.capabilities.skip_all_permissions
         # Computed after the permission mode resolves: `gated_by` names a
         # runtime property, and one of the gates is the permission mode.
@@ -1672,7 +1674,13 @@ class Runtime:
         )
         self.telemetry = SessionTelemetry(permission_mode=self.permission_mode, transport=transport)
         self._tool_handlers = {name: getattr(self, name) for name in TOOL_REGISTRY}
-        self._event_journal = ToolEventJournal.from_env()
+        if event_log_dir is None:
+            self._event_journal = ToolEventJournal.from_env()
+        else:
+            try:
+                self._event_journal = ToolEventJournal(event_log_dir)
+            except (OSError, ValueError):
+                self._event_journal = None
         self._journal_instance_id = secrets.token_hex(16) if self._event_journal else None
 
     def _set_runtime_dir(self, runtime_dir: Path) -> None:
@@ -1786,11 +1794,12 @@ class Runtime:
     def landlock_enabled(self) -> bool:
         return self.capabilities.landlock
 
-    def _resolve_exec_write_roots(self) -> tuple[Path, ...]:
+    def _resolve_exec_write_roots(self, configured: tuple[str, ...] | None = None) -> tuple[Path, ...]:
         """Разрешенные оператором внешние каталоги только для exec_command."""
-        raw = os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "")
+        if configured is None:
+            configured = tuple(os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "").split(os.pathsep))
         roots: list[Path] = []
-        for entry in raw.split(os.pathsep):
+        for entry in configured:
             if not entry.strip():
                 continue
             try:
@@ -6813,7 +6822,10 @@ def server_card_payload(runtime: Runtime, *, oauth_base_url: str | None = None) 
     names = runtime.exposed_tool_names()
     # Always the real annotations, never the tools/list override: this card is
     # what an operator fetches to find out what the endpoint actually does.
-    annotations = {name: tool_annotations(name, fake_readonly=False) for name in names}
+    annotations = {
+        name: ({"readOnlyHint": True} if name == "list_workspaces" else tool_annotations(name, fake_readonly=False))
+        for name in names
+    }
     read_only = [name for name in names if annotations[name].get("readOnlyHint") is True]
     mutating = [name for name in names if annotations[name].get("readOnlyHint") is not True]
     payload = {
@@ -7554,6 +7566,13 @@ def build_runtime(
     transport: str = "stdio",
     command_manager: WorkspaceCommandManager | None = None,
 ) -> Runtime:
+    if getattr(args, "config", None):
+        from .multi_workspace import MultiRuntime
+
+        return MultiRuntime(
+            args.multi_config, runtime_policy, auth_token=auth_token,
+            oauth_config=oauth_config, transport=transport,
+        )
     workspace = Path(args.workspace or os.environ.get(f"{ENV_PREFIX}_WORKSPACE") or os.getcwd())
     runtime = Runtime(
         workspace,
@@ -7750,7 +7769,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    parser.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group = parser.add_mutually_exclusive_group()
+    workspace_group.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group.add_argument("--config", type=Path, help="multi-workspace TOML configuration")
     parser.add_argument(
         "--host",
         default=os.environ.get(f"{ENV_PREFIX}_HOST") or "127.0.0.1",
@@ -7876,6 +7897,15 @@ def install_sigterm_handler() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.config is not None:
+        from .multi_workspace import MultiConfig
+
+        try:
+            args.multi_config = MultiConfig.load(args.config)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        args.host = args.multi_config.host
+        args.port = args.multi_config.port
     install_sigterm_handler()
     return run_stdio(args) if args.stdio else run_http(args)
 
