@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import subprocess
 import threading
 import tomllib
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ from .server import (
     ToolFailure,
     WorkspaceMutationPolicy,
     tool_definition,
+    runtime_parent_root,
+    runtime_parent_fallback_root,
 )
 from .tool_results import make_tool_result
 
@@ -32,6 +35,7 @@ NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
 CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
+    "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
     "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
     "shell_env_exclude", "shell_env_set",
 })
@@ -75,6 +79,10 @@ class WorkspaceSpec:
     permission_mode: str
     allow_network: bool
     exec_write_roots: tuple[str, ...]
+    exec_allow_roots: tuple[str, ...]
+    allow_cross_workspace_write: bool
+    worktree_parent: str | None
+    git_shared_write: bool
     mutation: WorkspaceMutationPolicy
     shell: ShellEnvPolicy
 
@@ -106,7 +114,9 @@ class MultiConfig:
             raise ValueError("Некорректный port")
         if type(hot) is not bool or server.get("lazy_init", True) is not True:
             raise ValueError("hot_reload должен быть boolean, lazy_init поддерживает только true")
-        defaults = _table(doc.get("defaults", {}), CONFIG_FIELDS - {"root", "description"}, "defaults")
+        defaults = _table(doc.get("defaults", {}), CONFIG_FIELDS - {
+            "root", "description", "worktree_parent", "git_shared_write",
+        }, "defaults")
         raw = doc.get("workspaces")
         if not isinstance(raw, dict) or not raw:
             raise ValueError("Нужен хотя бы один workspace")
@@ -133,8 +143,18 @@ class MultiConfig:
             roots = tuple(str(_absolute(item)) for item in _strings(
                 fields.get("exec_write_roots", []), "exec_write_roots"
             ))
+            read_roots = tuple(str(_absolute(item)) for item in _strings(
+                fields.get("exec_allow_roots", []), "exec_allow_roots"
+            ))
+            cross = fields.get("allow_cross_workspace_write", False)
+            parent = fields.get("worktree_parent")
+            shared = fields.get("git_shared_write", False)
+            if (type(cross) is not bool or type(shared) is not bool
+                or (parent is not None and (not isinstance(parent, str) or not NAME.fullmatch(parent)))
+                or (shared and (parent is None or mutation == "structured-only"))):
+                raise ValueError(f"Некорректная политика worktree: {name}")
             specs[name] = WorkspaceSpec(
-                root, description, mode, network, roots,
+                root, description, mode, network, roots, read_roots, cross, parent, shared,
                 WorkspaceMutationPolicy(mutation, _strings(fields.get("write_paths", []), "write_paths")),
                 ShellEnvPolicy(
                     inherit,
@@ -146,17 +166,68 @@ class MultiConfig:
         default = server.get("default_workspace", next(iter(specs)))
         if not isinstance(default, str) or default not in specs:
             raise ValueError("Неизвестный default_workspace")
+        protected = [path, path.with_name(path.name + ".serve.lock"), path.with_name(path.name + ".edit.lock")]
+        private_dirs = [runtime_parent_root().resolve()]
+        fallback = runtime_parent_fallback_root()
+        if fallback is not None:
+            private_dirs.append(fallback.resolve())
+        event_dir = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
+        if event_dir:
+            private_dirs.append(Path(event_dir).expanduser().resolve())
         for name, spec in specs.items():
-            if path.is_relative_to(spec.root):
+            if spec.worktree_parent is not None:
+                parent = specs.get(spec.worktree_parent)
+                if parent is None or parent is spec or parent.worktree_parent is not None:
+                    raise ValueError(f"Worktree {name}: нужен основной зарегистрированный репозиторий")
+            if any(_overlap(spec.root, item) for item in private_dirs):
+                raise ValueError(f"Workspace {name} пересекает служебный каталог MCP")
+            if any(item.is_relative_to(spec.root) for item in protected):
                 raise ValueError("Конфигурация должна находиться вне workspace")
             for other, target in specs.items():
                 if name != other and _overlap(spec.root, target.root):
                     raise ValueError(f"Пересекающиеся workspace: {name}, {other}")
                 for external in spec.exec_write_roots:
                     external_path = Path(external)
-                    if _overlap(external_path, target.root) or path.is_relative_to(external_path):
-                        raise ValueError(f"Внешний каталог {name} пересекает workspace или конфигурацию")
+                    if any(item.is_relative_to(external_path) for item in protected) or any(
+                        _overlap(external_path, item) for item in private_dirs
+                    ):
+                        raise ValueError(f"Внешний каталог {name} пересекает служебные данные MCP")
+                    if not _overlap(external_path, target.root):
+                        continue
+                    if (name == other or not spec.allow_cross_workspace_write
+                        or not external_path.is_relative_to(target.root) or external_path == target.root
+                        or ".git" in external_path.relative_to(target.root).parts):
+                        raise ValueError(f"Внешний каталог {name} пересекает workspace {other}")
         return cls(path, host, port, default, hot, specs)
+
+
+def _git_path(root: Path, option: str) -> Path:
+    # Не наследуем GIT_DIR, GIT_WORK_TREE и другие настройки выбора репозитория.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--path-format=absolute", option],
+        env=env, capture_output=True, text=True, timeout=10, check=True,
+    )
+    return Path(result.stdout.strip()).resolve(strict=True)
+
+
+def linked_git_dir(config: MultiConfig, name: str) -> Path | None:
+    spec = config.workspaces[name]
+    if spec.worktree_parent is None:
+        return None
+    parent = config.workspaces[spec.worktree_parent]
+    common = _git_path(parent.root, "--git-common-dir")
+    actual = _git_path(spec.root, "--git-common-dir")
+    git_dir = _git_path(spec.root, "--absolute-git-dir")
+    top = _git_path(spec.root, "--show-toplevel")
+    if (common != parent.root / ".git" or actual != common or top != spec.root
+        or git_dir.parent != common / "worktrees" or not (spec.root / ".git").is_file()
+        or (spec.root / ".git").is_symlink()):
+        raise ValueError(f"Worktree {name} не связан с зарегистрированным репозиторием")
+    backlink = (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+    if Path(backlink).resolve(strict=True) != spec.root / ".git":
+        raise ValueError(f"Worktree {name}: неверная обратная ссылка Git")
+    return common
 
 
 def _unwrap(value: str) -> tuple[str | None, str]:
@@ -205,9 +276,13 @@ def _route(config: MultiConfig, name: str, args: dict[str, Any]) -> str:
 
 def _result(name: str, result: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Менять только служебные поля, а не stdout, файлы и содержимое изображений."""
+    import copy
+
     payload = result.get("structuredContent")
     if not isinstance(payload, dict):
         return result
+    # Не изменять объект, который Runtime мог сохранить в кэше идемпотентности.
+    payload = copy.deepcopy(payload)
     changed = False
     if name in COMMAND_TOOLS:
         for field in ("command_id", "output_ref", "stream_output_ref"):
@@ -262,6 +337,9 @@ class MultiRuntime(Runtime):
         self._transport = transport
         self._runtimes: dict[str, Runtime] = {}
         self._lock = threading.RLock()
+        self._idle = threading.Condition(self._lock)
+        self._active_calls = 0
+        self._root_ids: dict[str, tuple[int, int]] = {}
         self._closed = False
         self._reload_error: str | None = None
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
@@ -290,17 +368,27 @@ class MultiRuntime(Runtime):
         spec = self.config.workspaces[name]
         if spec.root.resolve(strict=True) != spec.root or not spec.root.is_dir():
             raise ValueError(f"Корень workspace изменился: {name}")
+        info = spec.root.stat()
+        identity = (info.st_dev, info.st_ino)
         existing = self._runtimes.get(name)
+        if existing is not None and self._root_ids[name] != identity:
+            raise ValueError(f"Корень workspace заменен: {name}; нужен перезапуск")
+        shared_git_dir = linked_git_dir(self.config, name)
         if existing is not None:
+            if existing._shared_git_dir != shared_git_dir:
+                raise ValueError(f"Git-директория worktree изменилась: {name}")
             return existing
         runtime = Runtime(
             spec.root, permission_mode=spec.permission_mode, allow_network=spec.allow_network,
             workspace_mutation=spec.mutation, shell_env_policy=spec.shell,
-            exec_write_roots=spec.exec_write_roots, auth_token=self.auth_token,
+            exec_write_roots=spec.exec_write_roots, exec_allow_roots=spec.exec_allow_roots,
+            shared_git_dir=shared_git_dir, git_shared_write=spec.git_shared_write,
+            require_landlock=True, auth_token=self.auth_token,
             oauth_config=self.oauth_config, transport=self._transport,
             event_log_dir=Path(self._event_root) / name if self._event_root else None,
         )
         self._runtimes[name] = runtime
+        self._root_ids[name] = identity
         return runtime
 
     def exposed_tool_names(self) -> list[str]:
@@ -380,21 +468,29 @@ class MultiRuntime(Runtime):
             selected = _route(self.config, name, args)
             try:
                 runtime = self._runtime(selected)
-            except (OSError, ValueError, RuntimeError, ToolFailure) as exc:
+            except (OSError, ValueError, RuntimeError, ToolFailure, subprocess.SubprocessError) as exc:
                 return make_tool_result(name, {
                     "ok": False, "error": {
                         "code": "WORKSPACE_UNAVAILABLE", "message": str(exc),
                         "category": "environment", "retryable": True, "details": {"workspace": selected},
                     },
                 }, is_error=True)
+            self._active_calls += 1
         # Не держим блокировку реестра во время выполнения инструмента.
-        return _result(name, runtime.call_tool(name, args, context=context), selected)
+        try:
+            return _result(name, runtime.call_tool(name, args, context=context), selected)
+        finally:
+            with self._idle:
+                self._active_calls -= 1
+                self._idle.notify_all()
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            while self._active_calls:
+                self._idle.wait()
             runtimes = list(self._runtimes.values())
             self._runtimes.clear()
         for runtime in runtimes:

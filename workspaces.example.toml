@@ -18,3 +18,8 @@ description = "Основной репозиторий"
 root = "/path/to/other"
 description = "Другой репозиторий"
 # exec_write_roots = ["/path/to/build-cache"]
+
+# Индивидуальные дополнительные каталоги чтения:
+# exec_allow_roots = ["/path/to/toolchain"]
+# Только для явных каталогов сборки внутри другого workspace:
+# allow_cross_workspace_write = true

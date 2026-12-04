@@ -81,3 +81,20 @@ class MultiWorkspaceTests(unittest.TestCase):
             stream.write(f'exec_write_roots = ["{(self.root / "a").as_posix()}"]\n')
         with self.assertRaises(ValueError):
             MultiConfig.load(self.config)
+
+    def test_explicit_cross_workspace_write_is_narrow(self) -> None:
+        target = self.root / "a" / "build"
+        target.mkdir()
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write(f'allow_cross_workspace_write = true\nexec_write_roots = ["{target.as_posix()}"]\n')
+        config = MultiConfig.load(self.config)
+        self.assertEqual(config.workspaces["b"].exec_write_roots, (str(target),))
+        with self.assertRaises(ValueError):
+            self._reject_full_root()
+
+    def _reject_full_root(self) -> None:
+        text = self.config.read_text(encoding="utf-8").replace(
+            (self.root / "a" / "build").as_posix(), (self.root / "a").as_posix()
+        )
+        self.config.write_text(text, encoding="utf-8")
+        MultiConfig.load(self.config)
