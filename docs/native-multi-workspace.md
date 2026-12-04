@@ -81,6 +81,10 @@ workspace, но не весь корень и не .git. Такие катало
 для записи обоим Runtime. Для дополнительных каталогов чтения используйте
 exec_allow_roots. Глобальный EXEC_ALLOW_ROOTS не переносится автоматически.
 
+Настройка exec_allow_roots = ["/proc"] позволяет выполнить cat /proc/meminfo.
+Правила явных абсолютных аргументов и ограничения описаны в
+[External read arguments](permission-modes.md#external-read-arguments-linux).
+
 Multi на POSIX требует Landlock ABI >= 3 для exec_command и не откатывается
 к незапесоченному выполнению при ошибке создания ruleset. Одиночный режим
 сохраняет прежнюю политику. Не размещайте конфигурацию, runtime и журнал

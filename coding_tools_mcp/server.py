@@ -289,6 +289,8 @@ PATH_ARGUMENT_COMMANDS = {
     "wc",
 }
 PATTERN_THEN_PATH_COMMANDS = {"grep", "egrep", "fgrep", "rg", "sed", "awk"}
+# Только команды чтения без встроенных операций записи или запуска скриптов.
+EXTERNAL_READ_COMMANDS = {"cat", "head", "tail", "ls", "stat", "wc", "grep", "egrep", "fgrep"}
 SCRIPT_COMMANDS = {"bash", "sh", "zsh", "python", "python3", "node", "ruby", "perl"}
 ENV_OPTIONS_WITH_ARGUMENT = {
     "-u",
@@ -3707,7 +3709,7 @@ class Runtime:
         workdir = self.resolve_existing(str(workdir_arg))
         if not workdir.path.is_dir():
             raise ToolFailure("NOT_A_DIRECTORY", "workdir is not a directory.", category="validation")
-        self._check_command_policy(cmd, args)
+        external_read = self._check_command_policy(cmd, args)
         timeout_ms = int(args.get("timeout_ms", DEFAULT_PROCESS_LIFETIME_MS))
         yield_ms = int(args.get("yield_time_ms", DEFAULT_YIELD_MS))
         max_output_bytes = int(args.get("max_output_bytes", 65536))
@@ -3723,18 +3725,19 @@ class Runtime:
         popen_cmd: Any = cmd
         popen_shell = True
         popen_extra = process_group_popen_kwargs()
-        if (self._exec_write_roots or self._require_landlock) and not self.landlock_enabled():
+        require_landlock = bool(self._exec_write_roots or self._require_landlock or external_read)
+        if require_landlock and not self.landlock_enabled():
             raise ToolFailure(
                 "SANDBOX_UNAVAILABLE",
-                "External write roots require enabled Landlock.",
+                "External command access requires enabled Landlock.",
                 category="security",
             )
         if self.landlock_enabled():
             try:
-                if (self._exec_write_roots or self._require_landlock) and landlock_abi_version() < 3:
+                if require_landlock and landlock_abi_version() < 3:
                     raise ToolFailure(
                         "SANDBOX_UNAVAILABLE",
-                        "External write roots require Landlock ABI 3 or newer.",
+                        "External command access requires Landlock ABI 3 or newer.",
                         category="security",
                     )
                 landlock_fd = open_landlock_ruleset(
@@ -3749,7 +3752,7 @@ class Runtime:
                 popen_extra["pass_fds"] = (landlock_fd,)
                 landlock_confined = True
             except ToolFailure as exc:
-                if exc.code != "SANDBOX_UNAVAILABLE" or self._exec_write_roots or self._require_landlock:
+                if exc.code != "SANDBOX_UNAVAILABLE" or require_landlock:
                     raise
                 landlock_warning = landlock_unavailable_warning(exc)
         mutation = self.workspace_mutation_payload()
@@ -3878,10 +3881,10 @@ class Runtime:
                 return finish()
             time.sleep(0.02)
 
-    def _check_command_policy(self, cmd: str, args: dict[str, Any]) -> None:
+    def _check_command_policy(self, cmd: str, args: dict[str, Any]) -> bool:
         if self.dangerously_skip_all_permissions:
-            return
-        self._check_command_paths(cmd)
+            return False
+        external_read = self._check_command_paths(cmd)
         env = args.get("env", {})
         if isinstance(env, dict) and any(
             is_filtered_env_var(str(key), str(value)) for key, value in env.items()
@@ -3930,13 +3933,14 @@ class Runtime:
                 category="permission",
                 details={"permission": "network", "command": compact},
             )
+        return external_read
 
     def _add_exec_diagnostics(self, payload: dict[str, Any]) -> None:
         diagnostics = exec_output_diagnostics(payload)
         if diagnostics:
             payload["diagnostics"] = diagnostics
 
-    def _check_command_paths(self, cmd: str) -> None:
+    def _check_command_paths(self, cmd: str) -> bool:
         scannable = strip_heredoc_payloads(cmd)
         try:
             tokens = shlex_split(scannable)
@@ -3944,14 +3948,50 @@ class Runtime:
             tokens = scannable.split()
         for executable in command_executables(tokens):
             self._reject_setuid_executable(executable)
-        for candidate in explicit_command_path_candidates(tokens):
-            self._check_command_path_candidate(candidate)
+        external_read = False
+        for candidate, read_only in command_path_access_candidates(tokens):
+            external_read |= self._check_command_path_candidate(candidate, read_only=read_only)
+        return external_read
 
-    def _check_command_path_candidate(self, candidate: str) -> None:
+    def _is_configured_external_read_path(self, candidate: str) -> bool:
+        # Не использовать неявные системные корни Landlock как разрешение
+        # для абсолютных аргументов. Проверять только настройки оператора.
+        if not self.landlock_enabled() or not candidate.startswith("/") or "\\" in candidate:
+            return False
+        path = Path(candidate)
+        if ".." in path.parts:
+            return False
+        configured = self._exec_allow_roots
+        if configured is None:
+            configured = tuple(os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", "").split(os.pathsep))
+        try:
+            real = path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        for entry in configured:
+            if not entry.strip():
+                continue
+            try:
+                root = Path(entry).expanduser()
+                if not root.is_absolute():
+                    continue
+                canonical = root.resolve(strict=True)
+                if canonical == Path(canonical.anchor) or not canonical.is_dir():
+                    continue
+                if (
+                    (is_relative_to(path, root) or is_relative_to(path, canonical))
+                    and is_relative_to(real, canonical)
+                ):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return False
+
+    def _check_command_path_candidate(self, candidate: str, *, read_only: bool = False) -> bool:
         """Reject command path candidates that escape the workspace or cannot be checked safely."""
         candidate = candidate.strip()
         if not candidate or candidate in {"-", "--"}:
-            return
+            return False
 
         def escape_failure() -> ToolFailure:
             return ToolFailure(
@@ -3962,12 +4002,14 @@ class Runtime:
             )
 
         if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", candidate):
-            return
+            return False
         normalized = candidate.replace("\\", "/")
         if normalized in SPECIAL_DEVICE_PATHS:
-            return
+            return False
         if self.is_allowed_command_tmp_path(normalized):
-            return
+            return False
+        if read_only and self._is_configured_external_read_path(candidate):
+            return True
         if (
             normalized.startswith("/")
             or normalized.startswith("~")
@@ -3993,13 +4035,14 @@ class Runtime:
                     self.workspace.resolve_for_write(normalized)
                 except ToolFailure as write_exc:
                     if write_exc.code == "NOT_FOUND":
-                        return
+                        return False
                     if write_exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
                         raise escape_failure() from write_exc
                     raise
-                return
+                return False
             if exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
                 raise escape_failure() from exc
+        return False
 
     def _reject_setuid_executable(self, executable: str) -> None:
         if not executable:
@@ -5231,14 +5274,25 @@ def command_executables(tokens: list[str]) -> list[str]:
 
 
 def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
-    candidates: list[str] = []
+    return list(dict.fromkeys(path for path, _ in command_path_access_candidates(tokens)))
+
+
+def command_path_access_candidates(tokens: list[str]) -> list[tuple[str, bool]]:
+    candidates: list[tuple[str, bool]] = []
     index = 0
     current_command: str | None = None
     current_args: list[str] = []
+
+    def flush_arguments() -> None:
+        read_only = current_command in EXTERNAL_READ_COMMANDS
+        candidates.extend(
+            (path, read_only) for path in command_argument_path_candidates(current_command, current_args)
+        )
+
     while index < len(tokens):
         token = tokens[index]
         if token in SHELL_CONTROL_TOKENS:
-            candidates.extend(command_argument_path_candidates(current_command, current_args))
+            flush_arguments()
             current_command = None
             current_args = []
             index += 1
@@ -5248,7 +5302,7 @@ def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
             continue
         if token in REDIRECTION_TOKENS:
             if index + 1 < len(tokens):
-                candidates.append(tokens[index + 1])
+                candidates.append((tokens[index + 1], False))
             index += 2
             continue
         if token in HEREDOC_TOKENS:
@@ -5260,7 +5314,7 @@ def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
         else:
             current_args.append(token)
         index += 1
-    candidates.extend(command_argument_path_candidates(current_command, current_args))
+    flush_arguments()
     return list(dict.fromkeys(candidates))
 
 
