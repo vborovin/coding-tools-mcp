@@ -186,25 +186,64 @@ def _worktree_settings(
     return inherited
 
 
+def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.allow_network is not None:
+        fields["allow_network"] = args.allow_network
+    for key, additions, removals in (
+        ("exec_allow_roots", args.add_read_root, args.remove_read_root),
+        ("exec_write_roots", args.add_write_root, args.remove_write_root),
+    ):
+        if not additions and not removals:
+            continue
+        current = [str(Path(item).expanduser().resolve()) for item in fields.get(key, defaults.get(key, []))]
+        def canonical(path: str) -> str:
+            entry = Path(path).expanduser()
+            if not entry.is_absolute():
+                raise ValueError(f"Ожидается абсолютный путь: {path}")
+            return str(entry.resolve())
+        excluded = {canonical(item) for item in removals}
+        fields[key] = list(dict.fromkeys(
+            [item for item in current if item not in excluded] + [canonical(item) for item in additions]
+        ))
+    if args.set_env or args.unset_env:
+        env = dict(fields.get("shell_env_set", defaults.get("shell_env_set", {})))
+        for key in args.unset_env:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError(f"Некорректное имя переменной: {key}")
+            env.pop(key, None)
+        for assignment in args.set_env:
+            key, sep, value = assignment.partition("=")
+            if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError("Ожидается --set-env KEY=VALUE")
+            env[key] = value
+        fields["shell_env_set"] = env
+
+
 def _edit(path: Path, args: argparse.Namespace) -> None:
     with config_lock(path, "edit"):
         config = MultiConfig.load(path)
         with path.open("rb") as stream:
             document = tomllib.load(stream)
         entries = document["workspaces"]
-        if args.action == "add":
-            _new_name(args.name, entries)
-            root = Path(args.root).expanduser().resolve(strict=True)
+        if args.action in {"add", "update"}:
+            if args.action == "add":
+                _new_name(args.name, entries)
+                root = Path(args.root).expanduser().resolve(strict=True)
+                fields: dict[str, Any] = {}
+            else:
+                if args.name not in entries:
+                    raise ValueError(f"Неизвестный workspace: {args.name}")
+                root = config.workspaces[args.name].root
+                fields = dict(entries[args.name])
             if not root.is_dir():
                 raise ValueError("Workspace должен быть директорией")
-            fields: dict[str, Any] = {}
             if args.preset:
                 presets = _load_presets(_preset_path(path, args))
                 if args.preset not in presets:
                     raise ValueError(f"Неизвестный пресет: {args.preset}")
-                fields = _expand_preset(presets[args.preset], {
+                fields.update(_expand_preset(presets[args.preset], {
                     "root": str(root), "name": args.name, "home": str(Path.home()),
-                })
+                }))
             fields["root"] = str(root)
             if args.description is not None:
                 fields["description"] = args.description
@@ -213,6 +252,7 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
             entries[args.name] = fields
             if args.permission_mode:
                 entries[args.name]["permission_mode"] = args.permission_mode
+            _update_fields(fields, document.get("defaults", {}), args)
             with _staged(path, document) as staged:
                 spec = MultiConfig.load(staged, target_path=path).workspaces[args.name]
                 missing = _prepare_directories(spec)
@@ -289,14 +329,24 @@ def main(argv: list[str] | None = None) -> int:
     presets = sub.add_parser("presets")
     presets.add_argument("--presets-file", type=Path)
     add = sub.add_parser("add")
+    update = sub.add_parser("update")
     add.add_argument("name")
     add.add_argument("root", nargs="?", default=".")
-    add.add_argument("--description")
-    add.add_argument("--permission-mode", choices=("safe", "trusted"))
-    add.add_argument("--preset")
-    add.add_argument("--presets-file", type=Path)
-    add.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
-    add.add_argument("--dry-run", action="store_true", help="Проверить и показать новую запись без ее регистрации")
+    update.add_argument("name")
+    for action in (add, update):
+        action.add_argument("--description")
+        action.add_argument("--permission-mode", choices=("safe", "trusted"))
+        action.add_argument("--preset")
+        action.add_argument("--presets-file", type=Path)
+        action.add_argument("--allow-network", action=argparse.BooleanOptionalAction, default=None)
+        action.add_argument("--add-read-root", action="append", default=[])
+        action.add_argument("--remove-read-root", action="append", default=[])
+        action.add_argument("--add-write-root", action="append", default=[])
+        action.add_argument("--remove-write-root", action="append", default=[])
+        action.add_argument("--set-env", action="append", default=[])
+        action.add_argument("--unset-env", action="append", default=[])
+        action.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
+        action.add_argument("--dry-run", action="store_true", help="Проверить и показать запись без изменения конфигурации")
     remove = sub.add_parser("remove")
     remove.add_argument("name")
     worktree = sub.add_parser("worktree-add")

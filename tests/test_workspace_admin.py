@@ -132,6 +132,37 @@ class WorkspaceAdminTests(unittest.TestCase):
             os.chdir(cwd)
         self.assertEqual(MultiConfig.load(self.config).workspaces["other"].root, other)
 
+    def test_update_policy_from_cli_preserves_existing_fields(self) -> None:
+        cache = self.root / "cache"
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('description = "original"\n[workspaces.main.shell_env_set]\nKEEP = "yes"\n')
+        runtime = MultiRuntime(MultiConfig.load(self.config), RuntimePolicy("safe", ShellEnvPolicy(), False))
+        self.addCleanup(runtime.close)
+        original = self.config.read_bytes()
+        args = ("update", "main", "--permission-mode", "trusted", "--allow-network",
+                "--add-write-root", str(cache), "--set-env", "EXAMPLE=one=two", "--prepare")
+        with config_lock(self.config, "serve"):
+            self.assertEqual(self.cli(*args, "--dry-run"), 0)
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertFalse(cache.exists())
+            self.assertEqual(self.cli(*args), 0)
+            runtime.call_tool("list_workspaces", {})
+            spec = runtime.config.workspaces["main"]
+            self.assertEqual(spec.root, self.repo)
+            self.assertEqual(spec.description, "original")
+            self.assertTrue(spec.allow_network)
+            self.assertEqual(spec.permission_mode, "trusted")
+            self.assertEqual(spec.exec_write_roots, (str(cache),))
+            self.assertEqual(spec.shell.set, {"KEEP": "yes", "EXAMPLE": "one=two"})
+            self.assertEqual(self.cli("update", "main", "--no-allow-network",
+                                      "--remove-write-root", str(cache), "--unset-env", "EXAMPLE"), 0)
+            runtime.call_tool("list_workspaces", {})
+            spec = runtime.config.workspaces["main"]
+            self.assertFalse(spec.allow_network)
+            self.assertFalse(spec.exec_write_roots)
+            self.assertEqual(spec.shell.set, {"KEEP": "yes"})
+        self.assertTrue(cache.is_dir())
+
     def test_example_presets_are_loadable(self) -> None:
         example = Path(__file__).resolve().parents[1] / "presets.example.toml"
         self.assertEqual(self.cli("presets", "--presets-file", str(example)), 0)

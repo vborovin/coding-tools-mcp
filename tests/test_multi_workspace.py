@@ -126,6 +126,132 @@ class MultiWorkspaceTests(unittest.TestCase):
         self.runtime.call_tool("list_workspaces", {})
         self.assertNotIn("b", self.runtime.config.workspaces)
 
+    def test_hot_policy_update_recreates_only_changed_runtime(self) -> None:
+        for name in ("a", "b"):
+            self.runtime.call_tool("read_file", {"workspace": name, "path": "sample.txt"})
+        first, second = self.runtime._runtimes["a"], self.runtime._runtimes["b"]
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('permission_mode = "trusted"\n[workspaces.b.shell_env_set]\nEXAMPLE = "new"\n')
+        listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+        self.assertNotIn("warnings", listing)
+        self.assertIs(self.runtime._runtimes["a"], first)
+        self.assertNotIn("b", self.runtime._runtimes)
+        self.assertTrue(second._closed)
+        self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        self.assertIsNot(self.runtime._runtimes["b"], second)
+        self.assertEqual(self.runtime.config.workspaces["b"].permission_mode, "trusted")
+        self.assertEqual(self.runtime.config.workspaces["b"].shell.set["EXAMPLE"], "new")
+
+    def test_busy_policy_update_drains_only_affected_workspaces(self) -> None:
+        from threading import Event
+
+        self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        old = self.runtime._runtimes["b"]
+        entered, release = Event(), Event()
+        original = old.call_tool
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return original(*args, **kwargs)
+
+        with patch.object(old, "call_tool", side_effect=blocked), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.runtime.call_tool, "read_file", {"workspace": "b", "path": "sample.txt"})
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.config.open("a", encoding="utf-8") as stream:
+                    stream.write('permission_mode = "trusted"\n')
+                listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+                self.assertEqual(listing["workspaces"][1]["pending_action"], "update")
+                self.assertEqual(self.runtime.config.workspaces["b"].permission_mode, "safe")
+                self.assertFalse(old._closed)
+                denied = self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+                self.assertEqual(denied["structuredContent"]["error"]["code"], "WORKSPACE_DRAINING")
+                self.assertFalse(self.runtime.call_tool("read_file", {"workspace": "a", "path": "sample.txt"})["isError"])
+            finally:
+                release.set()
+            self.assertFalse(future.result()["isError"])
+        self.runtime.call_tool("list_workspaces", {})
+        self.assertTrue(old._closed)
+        self.assertEqual(self.runtime.config.workspaces["b"].permission_mode, "trusted")
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_hot_update_preserves_final_poll(self) -> None:
+        started = self.runtime.call_tool("exec_command", {
+            "workspace": "b", "cmd": "sleep 0.2; echo final", "yield_time_ms": 0,
+        })["structuredContent"]
+        self.assertEqual(started["status"], "running")
+        old = self.runtime._runtimes["b"]
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('permission_mode = "trusted"\n')
+        # Дождаться выхода процесса, но еще не получать результат через MCP.
+        with old.commands_lock:
+            command = next(iter(old.commands.values()))
+        command.process.wait(timeout=5)
+        listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+        self.assertEqual(listing["workspaces"][1]["pending_action"], "update")
+        final = self.runtime.call_tool("write_stdin", {
+            "command_id": started["command_id"], "chars": "", "yield_time_ms": 1000,
+        })["structuredContent"]
+        self.assertEqual(final["exit_code"], 0, final)
+        self.assertIn("final", final["stdout"])
+        self.runtime.call_tool("list_workspaces", {})
+        self.assertTrue(old._closed)
+        self.assertEqual(self.runtime.config.workspaces["b"].permission_mode, "trusted")
+
+    def test_hot_update_keeps_root_identity_and_rejects_rebinding(self) -> None:
+        self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        original = self.config.read_text(encoding="utf-8")
+        self.config.write_text(original.replace(str(self.root / "b"), str(self.root / "c")), encoding="utf-8")
+        listing = self.runtime.call_tool("list_workspaces", {})["structuredContent"]
+        self.assertIn("перезапуска", listing["warnings"][0])
+        self.assertEqual(self.runtime.config.workspaces["b"].root, self.root / "b")
+        self.config.write_text(original + 'permission_mode = "trusted"\n', encoding="utf-8")
+        self.runtime.call_tool("list_workspaces", {})
+        (self.root / "b").rename(self.root / "old-b")
+        (self.root / "b").mkdir()
+        (self.root / "b" / "sample.txt").write_text("replacement", encoding="utf-8")
+        denied = self.runtime.call_tool("read_file", {"workspace": "b", "path": "sample.txt"})
+        self.assertEqual(denied["structuredContent"]["error"]["code"], "WORKSPACE_UNAVAILABLE")
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_hot_update_changes_real_command_access(self) -> None:
+        external = self.root / "external"
+        external.mkdir()
+        file = external / "sample.txt"
+        file.write_text("external-data", encoding="utf-8")
+        original = self.config.read_text(encoding="utf-8")
+        args = {"workspace": "b", "cmd": f'cat "{file}"', "yield_time_ms": 1000}
+        denied = self.runtime.call_tool("exec_command", args)
+        self.assertTrue(denied["isError"], denied)
+        self.config.write_text(original + f'exec_allow_roots = ["{external}"]\n', encoding="utf-8")
+        allowed = self.runtime.call_tool("exec_command", args)["structuredContent"]
+        self.assertEqual(allowed["exit_code"], 0, allowed)
+        self.assertEqual(allowed["stdout"], "external-data")
+        self.config.write_text(original, encoding="utf-8")
+        denied = self.runtime.call_tool("exec_command", args)
+        self.assertTrue(denied["isError"], denied)
+        self.assertEqual(denied["structuredContent"]["error"]["code"], "PERMISSION_REQUIRED")
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_unobserved_output_does_not_block_reload_indefinitely(self) -> None:
+        started = self.runtime.call_tool("exec_command", {
+            "workspace": "b", "cmd": "sleep 0.1", "yield_time_ms": 0,
+        })["structuredContent"]
+        self.assertEqual(started["status"], "running")
+        old = self.runtime._runtimes["b"]
+        with old.commands_lock:
+            command = next(iter(old.commands.values()))
+        command.process.wait(timeout=5)
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('permission_mode = "trusted"\n')
+        self.runtime.call_tool("list_workspaces", {})
+        self.assertFalse(old._closed)
+        with patch("coding_tools_mcp.multi_workspace.RELOAD_OUTPUT_GRACE_SECONDS", 0):
+            self.runtime.call_tool("list_workspaces", {})
+        self.assertTrue(old._closed)
+        self.assertEqual(self.runtime.config.workspaces["b"].permission_mode, "trusted")
+
     def test_context_is_fresh_and_scoped(self) -> None:
         (self.root / "a" / "AGENTS.md").write_text("only-a", encoding="utf-8")
         (self.root / "b" / "AGENTS.md").write_text("only-b", encoding="utf-8")

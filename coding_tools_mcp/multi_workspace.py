@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,8 @@ from .tool_results import make_tool_result
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
+# Даем клиенту получить финальный результат асинхронной команды до смены Runtime.
+RELOAD_OUTPUT_GRACE_SECONDS = 30
 CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
@@ -418,16 +421,19 @@ class MultiRuntime(Runtime):
         self._workspace_calls: dict[str, int] = {}
         self._admin_busy: set[str] = set()
         self._pending_removals: set[str] = set()
+        self._pending_updates: set[str] = set()
         self._root_ids: dict[str, tuple[int, int]] = {}
         self._closed = False
         self._reload_error: str | None = None
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
 
     def _refresh(self, *, retain_for: str | None = None) -> None:
-        # Удаление регистрации допустимо только после завершения операций и команд.
+        # Публикуем целиком проверенный снимок: смешивание старых и новых
+        # политик разных workspace может нарушить ограничения пересечения путей.
         if not self.config.hot_reload or self._admin_busy:
             return
         self._pending_removals.clear()
+        self._pending_updates.clear()
         try:
             candidate = MultiConfig.load(self.config.path)
             old = self.config
@@ -436,16 +442,28 @@ class MultiRuntime(Runtime):
             ):
                 raise ValueError("Изменение настроек сервера требует перезапуска")
             removed = old.workspaces.keys() - candidate.workspaces.keys()
+            updated = set()
             for name in old.workspaces.keys() & candidate.workspaces.keys():
-                if candidate.workspaces[name] != old.workspaces[name]:
-                    raise ValueError(f"Изменение политики {name} требует перезапуска")
-            busy = [name for name in sorted(removed) if name == retain_for or self._workspace_busy(name)]
+                previous = old.workspaces[name]
+                following = candidate.workspaces[name]
+                if (previous.root, previous.worktree_parent, previous.managed_worktree) != (
+                    following.root, following.worktree_parent, following.managed_worktree
+                ):
+                    raise ValueError(f"Изменение идентичности workspace {name} требует перезапуска")
+                if following != previous:
+                    updated.add(name)
+            busy = [
+                name for name in sorted(removed | updated)
+                if name == retain_for or self._workspace_busy(name) or self._awaiting_terminal_output(name)
+            ]
             if busy:
                 self._pending_removals.update(removed)
-                raise ValueError("Удаление отложено, workspace занят: " + ", ".join(busy))
-            for name in removed:
+                self._pending_updates.update(updated)
+                raise ValueError("Обновление отложено, workspace занят или ожидает выдачи результата: " + ", ".join(busy))
+            for name in removed | updated:
                 runtime = self._runtimes.pop(name, None)
-                self._root_ids.pop(name, None)
+                if name in removed:
+                    self._root_ids.pop(name, None)
                 if runtime is not None:
                     runtime.close()
             self.config = candidate
@@ -464,6 +482,20 @@ class MultiRuntime(Runtime):
                 command.process.poll() is None for command in runtime.commands.values()
             ))
 
+    def _awaiting_terminal_output(self, name: str) -> bool:
+        runtime = self._runtimes.get(name)
+        if runtime is None:
+            return False
+        now = time.time()
+        with runtime.commands_lock:
+            commands = list(runtime.commands.values()) + list(runtime.output_commands.values())
+        for command in commands:
+            command.refresh_status()
+            if (command.observed_at is None and command.completed_at is not None
+                and now - command.completed_at < RELOAD_OUTPUT_GRACE_SECONDS):
+                return True
+        return False
+
     def _runtime(self, name: str) -> Runtime:
         spec = self.config.workspaces[name]
         if spec.root.resolve(strict=True) != spec.root or not spec.root.is_dir():
@@ -471,7 +503,7 @@ class MultiRuntime(Runtime):
         info = spec.root.stat()
         identity = (info.st_dev, info.st_ino)
         existing = self._runtimes.get(name)
-        if existing is not None and self._root_ids[name] != identity:
+        if name in self._root_ids and self._root_ids[name] != identity:
             raise ValueError(f"Корень workspace заменен: {name}; нужен перезапуск")
         shared_git_dir = linked_git_dir(self.config, name)
         if existing is not None:
@@ -601,7 +633,8 @@ class MultiRuntime(Runtime):
                      **({"worktree_parent": spec.worktree_parent, "managed_worktree": spec.managed_worktree}
                         if spec.worktree_parent else {}),
                      **({"worktree_creation_enabled": True} if spec.worktree_pool else {}),
-                     **({"state": "draining"} if key in self._pending_removals else {})}
+                     **({"state": "draining", "pending_action": "remove"} if key in self._pending_removals else {}),
+                     **({"state": "draining", "pending_action": "update"} if key in self._pending_updates else {})}
                     for key, spec in self.config.workspaces.items()
                 ]
                 summary = "Workspace по умолчанию: " + self.config.default + "\n" + "\n".join(
@@ -619,8 +652,10 @@ class MultiRuntime(Runtime):
             selected = _route(self.config, name, args)
             if selected in self._admin_busy:
                 return self._admin_failure("WORKSPACE_BUSY", "Идет операция с worktree", retryable=True)
-            if selected in self._pending_removals and name not in {"write_stdin", "kill_command", "read_output"}:
-                return self._admin_failure("WORKSPACE_DRAINING", "Workspace ожидает удаления", retryable=True)
+            if (selected in self._pending_removals or selected in self._pending_updates) and name not in {
+                "write_stdin", "kill_command", "read_output"
+            }:
+                return self._admin_failure("WORKSPACE_DRAINING", "Workspace ожидает смены конфигурации", retryable=True)
             try:
                 runtime = self._runtime(selected)
             except (OSError, ValueError, RuntimeError, ToolFailure, subprocess.SubprocessError) as exc:
