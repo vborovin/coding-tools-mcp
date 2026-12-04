@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -246,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 def _managed_git(root: Path, common: Path, child: Path, scratch: Path, *args: str,
-                 remove: bool = False, allow_missing: bool = False) -> str:
+                 remove: bool = False, allow_missing: bool = False, lfs: bool = False) -> str:
     """Фиксированные Git-операции под Landlock, без глобального Git config."""
     import shlex
     import shutil
@@ -264,6 +265,7 @@ def _managed_git(root: Path, common: Path, child: Path, scratch: Path, *args: st
         "PATH": os.defpath + ":/usr/local/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C",
+        "GIT_LFS_SKIP_SMUDGE": "1", "GIT_NO_LAZY_FETCH": "1",
     }
     fd = open_landlock_ruleset(
         root, guard_allow_roots(()), write_roots=[common, child, scratch], workspace_writable=False,
@@ -274,7 +276,16 @@ def _managed_git(root: Path, common: Path, child: Path, scratch: Path, *args: st
             add_landlock_path(fd, child.parent, LANDLOCK_ACCESS_FS_REMOVE_DIR)
         argv = [git, "-C", str(root), "-c", "core.hooksPath=/dev/null",
                 "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-                "-c", "protocol.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args]
+                "-c", "protocol.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+        if lfs:
+            # Фиксированные команды вместо произвольных значений из Git config.
+            argv += ["-c", "filter.lfs.clean=git-lfs clean -- %f",
+                     "-c", "filter.lfs.smudge=git-lfs smudge --skip -- %f",
+                     "-c", "filter.lfs.process=git-lfs filter-process --skip",
+                     "-c", "filter.lfs.required=true",
+                     "-c", f"lfs.storage={common / 'lfs'}",
+                     "-c", "lfs.fetchinclude=", "-c", "lfs.fetchexclude="]
+        argv += args
         result = subprocess.run(
             landlock_exec_argv(fd, shlex.join(argv)), cwd=root, env=env, pass_fds=(fd,),
             capture_output=True, text=True, timeout=180,
@@ -284,6 +295,47 @@ def _managed_git(root: Path, common: Path, child: Path, scratch: Path, *args: st
         return result.stdout
     finally:
         os.close(fd)
+
+
+_LFS_FILTER_VALUES = {
+    "filter.lfs.clean": {"git-lfs clean -- %f"},
+    "filter.lfs.smudge": {"git-lfs smudge -- %f", "git-lfs smudge --skip -- %f"},
+    "filter.lfs.process": {"git-lfs filter-process", "git-lfs filter-process --skip"},
+    "filter.lfs.required": {"true", "false"},
+}
+
+
+def _managed_filter_policy(root: Path, common: Path, child: Path, scratch: Path) -> bool:
+    """Разрешаем только стандартную конфигурацию LFS, без расширений."""
+    config = _managed_git(root, common, child, scratch, "config", "--null",
+                          "--get-regexp", r"^(filter\.|lfs\.extension\.|lfs\.storage$)",
+                          allow_missing=True)
+    enabled = False
+    for entry in config.split("\0"):
+        if not entry:
+            continue
+        key, sep, value = entry.partition("\n")
+        if not sep:
+            raise ValueError("Некорректная запись Git config")
+        if key == "lfs.storage":
+            # Относительный путь Git LFS интерпретирует относительно .git.
+            storage = Path(value)
+            if not storage.is_absolute():
+                storage = common / storage
+            if storage.resolve() != (common / "lfs").resolve():
+                raise ValueError("Managed worktree поддерживает только общее .git/lfs")
+            continue
+        if key not in _LFS_FILTER_VALUES or value not in _LFS_FILTER_VALUES[key]:
+            raise ValueError(f"Managed worktree не поддерживает нестандартный Git filter или LFS extension: {key}")
+        enabled = True
+    if enabled:
+        import shutil
+
+        if shutil.which("git-lfs", path=os.defpath + ":/usr/local/bin") is None:
+            raise ValueError("Для managed worktree с LFS требуется git-lfs")
+        if (common / "lfs").resolve() != common / "lfs":
+            raise ValueError("Символьная ссылка на внешнее хранилище Git LFS не поддерживается")
+    return enabled
 
 
 def remote_worktree(snapshot: MultiConfig, action: str, args: dict[str, str]) -> dict[str, Any]:
@@ -337,43 +389,60 @@ def remote_worktree(snapshot: MultiConfig, action: str, args: dict[str, str]) ->
                 with _staged(path, document) as staged:
                     child.mkdir(mode=0o700)
                     added = False
+                    filters_checked = False
+                    lfs_enabled = False
+                    missing_lfs = 0
                     try:
                         def git(*argv: str, allow_missing: bool = False) -> str:
                             return _managed_git(parent.root, common, child, scratch, *argv,
                                                 allow_missing=allow_missing)
 
-                        if git("config", "--get-regexp", r"^filter\.", allow_missing=True):
-                            raise ValueError("Managed worktree не поддерживает внешние Git filters")
+                        lfs_enabled = _managed_filter_policy(parent.root, common, child, scratch)
                         git("check-ref-format", "--branch", branch)
                         commit = git("rev-parse", "--verify", "--end-of-options", start + "^{commit}").strip()
-                        git("worktree", "add", "-b", branch, "--", str(child), commit)
+                        # До checkout проверяем effective config именно нового worktree.
+                        git("worktree", "add", "--no-checkout", "-b", branch, "--", str(child), commit)
                         added = True
                         linked_git_dir(MultiConfig.load(staged, target_path=path), name)
+                        lfs_enabled = _managed_filter_policy(child, common, child, scratch) or lfs_enabled
+                        filters_checked = True
+                        _managed_git(child, common, child, scratch, "reset", "--hard", "HEAD", lfs=lfs_enabled)
+                        if lfs_enabled:
+                            # checkout восстанавливает только локальные объекты, не выполняет fetch.
+                            _managed_git(child, common, child, scratch, "lfs", "checkout", lfs=True)
+                            files = _managed_git(child, common, child, scratch, "lfs", "ls-files", "--long", lfs=True)
+                            missing_lfs = sum(bool(re.match(r"^[0-9a-f]{64} - ", line)) for line in files.splitlines())
                         os.replace(staged, path)
                     except BaseException:
                         # Ветку не удаляем. При ошибке оставляем данные, которые нельзя безопасно убрать.
                         try:
-                            if added:
+                            if added and filters_checked:
                                 _managed_git(parent.root, common, child, scratch,
-                                             "worktree", "remove", "--", str(child), remove=True)
-                            else:
+                                             "worktree", "remove", "--", str(child), remove=True, lfs=lfs_enabled)
+                            elif not added:
                                 child.rmdir()
                         except (OSError, ValueError, subprocess.SubprocessError):
                             pass
                         raise
-                return {"ok": True, "workspace": name, "root": str(child), "branch": branch,
-                        "summary": f"Создан и зарегистрирован workspace {name} ({branch})"}
+                payload: dict[str, Any] = {"ok": True, "workspace": name, "root": str(child), "branch": branch,
+                           "summary": f"Создан и зарегистрирован workspace {name} ({branch})"}
+                if lfs_enabled:
+                    payload["lfs_missing"] = missing_lfs
+                    if missing_lfs:
+                        warning = f"Нет локальных LFS-объектов для {missing_lfs} файлов; оставлены указатели"
+                        payload["warnings"] = [warning]
+                        payload["summary"] += "\n" + warning
+                return payload
             spec = config.workspaces[name]
             if not spec.managed_worktree or spec.root != child or linked_git_dir(config, name) != common:
                 raise ValueError("Нельзя удалить незарегистрированное или чужое рабочее дерево")
             _delete_entry(name, config, entries)
             with _staged(path, document) as staged:
-                if _managed_git(child, common, child, scratch, "config", "--get-regexp",
-                                r"^filter\.", allow_missing=True):
-                    raise ValueError("Managed worktree не поддерживает внешние Git filters")
+                lfs_enabled = _managed_filter_policy(child, common, child, scratch)
+                parent_lfs = _managed_filter_policy(parent.root, common, child, scratch)
                 # Git проверяет изменения и не удаляет ветку. --force не используется.
                 _managed_git(parent.root, common, child, scratch,
-                             "worktree", "remove", "--", str(child), remove=True)
+                             "worktree", "remove", "--", str(child), remove=True, lfs=lfs_enabled or parent_lfs)
                 os.replace(staged, path)
             return {"ok": True, "workspace": name, "root": str(child),
                     "summary": f"Удален managed worktree {name}; ветка сохранена"}

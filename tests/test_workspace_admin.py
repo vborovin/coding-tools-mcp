@@ -219,3 +219,66 @@ class WorkspaceAdminTests(unittest.TestCase):
             result = runtime.call_tool("worktree_remove", {"workspace": name})
             self.assertFalse(result["isError"], result)
             self.assertTrue((target / name).exists())
+
+    @unittest.skipUnless(landlock_abi_version() >= 3 and shutil.which("git-lfs"), "Нужны Landlock и Git LFS")
+    def test_managed_lfs_uses_local_objects_and_reports_missing(self) -> None:
+        import hashlib
+
+        self.git("lfs", "install", "--local", "--skip-repo")
+        self.git("lfs", "track", "*.bin")
+        cached = b"local LFS object\n" * 100
+        missing = b"missing LFS object\n" * 100
+        (self.repo / "cached.bin").write_bytes(cached)
+        (self.repo / "missing.bin").write_bytes(missing)
+        self.git("add", ".gitattributes", "cached.bin", "missing.bin")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "LFS files")
+        oid = hashlib.sha256(missing).hexdigest()
+        objects = self.repo / ".git" / "lfs" / "objects"
+        (objects / oid[:2] / oid[2:4] / oid).unlink()
+        pool = self.root / "pool"
+        pool.mkdir()
+        self.configure_cargo("shared", pool=pool)
+        runtime = MultiRuntime(MultiConfig.load(self.config), RuntimePolicy("safe", ShellEnvPolicy(), False))
+        self.addCleanup(runtime.close)
+        created = runtime.call_tool("worktree_create", {
+            "workspace": "main", "name": "task", "branch": "feature/lfs",
+        })
+        self.assertFalse(created["isError"], created)
+        result = created["structuredContent"]
+        self.assertEqual(result["lfs_missing"], 1, result)
+        self.assertTrue(result["warnings"])
+        child = pool / "task"
+        self.assertEqual((child / "cached.bin").read_bytes(), cached)
+        self.assertIn(oid.encode(), (child / "missing.bin").read_bytes())
+        self.assertEqual((self.repo / "missing.bin").read_bytes(), missing)
+        self.assertFalse((objects / oid[:2] / oid[2:4] / oid).exists())
+        # Измененный LFS-файл не должен быть удален.
+        (child / "cached.bin").write_bytes(b"modified")
+        refused = runtime.call_tool("worktree_remove", {"workspace": "task"})
+        self.assertTrue(refused["isError"], refused)
+        self.assertEqual((child / "cached.bin").read_bytes(), b"modified")
+        (child / "cached.bin").write_bytes(cached)
+        removed = runtime.call_tool("worktree_remove", {"workspace": "task"})
+        self.assertFalse(removed["isError"], removed)
+        self.assertFalse(child.exists())
+        cached_oid = hashlib.sha256(cached).hexdigest()
+        self.assertEqual((objects / cached_oid[:2] / cached_oid[2:4] / cached_oid).read_bytes(), cached)
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock")
+    def test_managed_rejects_nonstandard_filters(self) -> None:
+        pool = self.root / "pool"
+        pool.mkdir()
+        self.configure_cargo("shared", pool=pool)
+        runtime = MultiRuntime(MultiConfig.load(self.config), RuntimePolicy("safe", ShellEnvPolicy(), False))
+        self.addCleanup(runtime.close)
+        for key in ("filter.custom.clean", "filter.lfs.clean", "lfs.extension.custom.clean"):
+            with self.subTest(key=key):
+                self.git("config", key, "false")
+                created = runtime.call_tool("worktree_create", {
+                    "workspace": "main", "name": "task", "branch": "feature/denied",
+                })
+                self.assertTrue(created["isError"], created)
+                self.assertIn("нестандартный", created["structuredContent"]["error"]["message"])
+                self.assertFalse((pool / "task").exists())
+                self.assertNotIn("task", runtime.config.workspaces)
+                self.git("config", "--unset", key)
