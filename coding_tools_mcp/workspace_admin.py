@@ -421,6 +421,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
     sub.add_parser("validate")
+    reconcile_parser = sub.add_parser("reconcile")
+    reconcile_parser.add_argument("parent", nargs="?")
+    reconcile_parser.add_argument("--json", action="store_true")
+    recovery = reconcile_parser.add_mutually_exclusive_group()
+    recovery.add_argument("--adopt", metavar="NAME")
+    recovery.add_argument("--forget", metavar="NAME")
     for action_name in ("status", "doctor", "resources"):
         diagnostic = sub.add_parser(action_name)
         diagnostic.add_argument("--json", action="store_true")
@@ -467,6 +473,10 @@ def main(argv: list[str] | None = None) -> int:
             for name, spec in config.workspaces.items():
                 suffix = " (default)" if name == config.default else ""
                 print(f"{name}{suffix}\t{spec.root}\t{spec.description}")
+        elif args.action == "reconcile":
+            from .workspace_reconcile import reconcile
+
+            return reconcile(path, args)
         elif args.action in {"status", "doctor", "resources"}:
             return _diagnostics(config, args)
         elif args.action == "presets":
