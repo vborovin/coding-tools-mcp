@@ -1574,6 +1574,12 @@ class Runtime:
         workspace_mutation: WorkspaceMutationPolicy | None = None,
         transport: str = "stdio",
         command_manager: WorkspaceCommandManager | None = None,
+        exec_write_roots: tuple[str, ...] | None = None,
+        event_log_dir: Path | None = None,
+        exec_allow_roots: tuple[str, ...] | None = None,
+        shared_git_dir: Path | None = None,
+        git_shared_write: bool = False,
+        require_landlock: bool = False,
     ) -> None:
         self.workspace = Workspace(workspace)
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
@@ -1595,7 +1601,14 @@ class Runtime:
             )
         self.permission_mode = permission_mode
         self.capabilities = PERMISSION_MODE_CAPABILITIES[permission_mode]
-        self._exec_write_roots = self._resolve_exec_write_roots()
+        self._exec_write_roots = self._resolve_exec_write_roots(exec_write_roots)
+        self._exec_allow_roots = exec_allow_roots
+        self._shared_git_dir = shared_git_dir
+        self._git_shared_write = git_shared_write
+        self._require_landlock = require_landlock
+        if git_shared_write and (shared_git_dir is None or self.workspace_mutation.structured_only):
+            raise ToolFailure("INVALID_ARGUMENT", "Shared Git writes require an unrestricted linked worktree.",
+                              category="validation")
         self.dangerously_skip_all_permissions = self.capabilities.skip_all_permissions
         # Computed after the permission mode resolves: `gated_by` names a
         # runtime property, and one of the gates is the permission mode.
@@ -1672,7 +1685,13 @@ class Runtime:
         )
         self.telemetry = SessionTelemetry(permission_mode=self.permission_mode, transport=transport)
         self._tool_handlers = {name: getattr(self, name) for name in TOOL_REGISTRY}
-        self._event_journal = ToolEventJournal.from_env()
+        if event_log_dir is None:
+            self._event_journal = ToolEventJournal.from_env()
+        else:
+            try:
+                self._event_journal = ToolEventJournal(event_log_dir)
+            except (OSError, ValueError):
+                self._event_journal = None
         self._journal_instance_id = secrets.token_hex(16) if self._event_journal else None
 
     def _set_runtime_dir(self, runtime_dir: Path) -> None:
@@ -1786,11 +1805,12 @@ class Runtime:
     def landlock_enabled(self) -> bool:
         return self.capabilities.landlock
 
-    def _resolve_exec_write_roots(self) -> tuple[Path, ...]:
+    def _resolve_exec_write_roots(self, configured: tuple[str, ...] | None = None) -> tuple[Path, ...]:
         """Разрешенные оператором внешние каталоги только для exec_command."""
-        raw = os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "")
+        if configured is None:
+            configured = tuple(os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "").split(os.pathsep))
         roots: list[Path] = []
-        for entry in raw.split(os.pathsep):
+        for entry in configured:
             if not entry.strip():
                 continue
             try:
@@ -1831,6 +1851,10 @@ class Runtime:
                     category="security",
                 ) from exc
         roots = [self.runtime_dir, *self._exec_write_roots]
+        if self._shared_git_dir is not None and self._git_shared_write:
+            if self._shared_git_dir.resolve(strict=True) != self._shared_git_dir:
+                raise ToolFailure("SANDBOX_UNAVAILABLE", "Shared Git directory changed.", category="security")
+            roots.append(self._shared_git_dir)
         if self.workspace_mutation.structured_only:
             roots.extend(self._ensure_workspace_write_paths())
         return roots
@@ -2046,6 +2070,9 @@ class Runtime:
             "tmpdir": str(self.command_tmp_dir()),
             "cache_dir": str(self.cache_dir),
             "exec_write_roots": [str(root) for root in self._exec_write_roots],
+            **({"exec_allow_roots": list(self._exec_allow_roots)} if self._exec_allow_roots is not None else {}),
+            **({"shared_git_dir": str(self._shared_git_dir), "git_shared_write": self._git_shared_write}
+               if self._shared_git_dir is not None else {}),
         }
 
     def _landlock_enforced(self, landlock: dict[str, Any]) -> bool:
@@ -3696,7 +3723,7 @@ class Runtime:
         popen_cmd: Any = cmd
         popen_shell = True
         popen_extra = process_group_popen_kwargs()
-        if self._exec_write_roots and not self.landlock_enabled():
+        if (self._exec_write_roots or self._require_landlock) and not self.landlock_enabled():
             raise ToolFailure(
                 "SANDBOX_UNAVAILABLE",
                 "External write roots require enabled Landlock.",
@@ -3704,7 +3731,7 @@ class Runtime:
             )
         if self.landlock_enabled():
             try:
-                if self._exec_write_roots and landlock_abi_version() < 3:
+                if (self._exec_write_roots or self._require_landlock) and landlock_abi_version() < 3:
                     raise ToolFailure(
                         "SANDBOX_UNAVAILABLE",
                         "External write roots require Landlock ABI 3 or newer.",
@@ -3712,7 +3739,8 @@ class Runtime:
                     )
                 landlock_fd = open_landlock_ruleset(
                     self.workspace.root,
-                    guard_allow_roots(),
+                    [*guard_allow_roots(self._exec_allow_roots),
+                     *([str(self._shared_git_dir)] if self._shared_git_dir is not None else [])],
                     write_roots=self.landlock_write_roots(),
                     workspace_writable=not self.workspace_mutation.structured_only,
                 )
@@ -3721,7 +3749,7 @@ class Runtime:
                 popen_extra["pass_fds"] = (landlock_fd,)
                 landlock_confined = True
             except ToolFailure as exc:
-                if exc.code != "SANDBOX_UNAVAILABLE" or self._exec_write_roots:
+                if exc.code != "SANDBOX_UNAVAILABLE" or self._exec_write_roots or self._require_landlock:
                     raise
                 landlock_warning = landlock_unavailable_warning(exc)
         mutation = self.workspace_mutation_payload()
@@ -5783,7 +5811,7 @@ def _resolved_system_path_root_prefixes() -> tuple[Path, ...]:
     return tuple(prefixes)
 
 
-def guard_allow_roots() -> list[str]:
+def guard_allow_roots(configured: tuple[str, ...] | None = None) -> list[str]:
     # Keyed on the env vars the computation reads, so repeated exec_command
     # calls skip the dozens of Path.resolve()/is_dir() syscalls while env
     # changes still invalidate the cache.
@@ -5791,7 +5819,7 @@ def guard_allow_roots() -> list[str]:
         _guard_allow_roots_cached(
             os.environ.get("JAVA_HOME", ""),
             os.environ.get("PATH", ""),
-            os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", ""),
+            os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", "") if configured is None else os.pathsep.join(configured),
         )
     )
 
@@ -6813,7 +6841,10 @@ def server_card_payload(runtime: Runtime, *, oauth_base_url: str | None = None) 
     names = runtime.exposed_tool_names()
     # Always the real annotations, never the tools/list override: this card is
     # what an operator fetches to find out what the endpoint actually does.
-    annotations = {name: tool_annotations(name, fake_readonly=False) for name in names}
+    annotations = {
+        name: ({"readOnlyHint": True} if name == "list_workspaces" else tool_annotations(name, fake_readonly=False))
+        for name in names
+    }
     read_only = [name for name in names if annotations[name].get("readOnlyHint") is True]
     mutating = [name for name in names if annotations[name].get("readOnlyHint") is not True]
     payload = {
@@ -7554,6 +7585,13 @@ def build_runtime(
     transport: str = "stdio",
     command_manager: WorkspaceCommandManager | None = None,
 ) -> Runtime:
+    if getattr(args, "config", None):
+        from .multi_workspace import MultiRuntime
+
+        return MultiRuntime(
+            args.multi_config, runtime_policy, auth_token=auth_token,
+            oauth_config=oauth_config, transport=transport,
+        )
     workspace = Path(args.workspace or os.environ.get(f"{ENV_PREFIX}_WORKSPACE") or os.getcwd())
     runtime = Runtime(
         workspace,
@@ -7750,7 +7788,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    parser.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group = parser.add_mutually_exclusive_group()
+    workspace_group.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group.add_argument("--config", type=Path, help="multi-workspace TOML configuration")
     parser.add_argument(
         "--host",
         default=os.environ.get(f"{ENV_PREFIX}_HOST") or "127.0.0.1",
@@ -7874,9 +7914,35 @@ def install_sigterm_handler() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    if actual_argv and actual_argv[0] == "workspace":
+        from .workspace_admin import main as admin_main
+
+        return admin_main(actual_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(actual_argv)
+    if args.config is not None:
+        from .multi_workspace import MultiConfig
+
+        try:
+            args.multi_config = MultiConfig.load(args.config)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        args.host = args.multi_config.host
+        args.port = args.multi_config.port
     install_sigterm_handler()
+    if args.config is not None:
+        from .workspace_admin import config_lock
+
+        try:
+            with config_lock(args.multi_config.path, "serve", blocking=False):
+                # Повторное чтение под блокировкой исключает гонку с удалением.
+                args.multi_config = MultiConfig.load(args.multi_config.path)
+                args.host, args.port = args.multi_config.host, args.multi_config.port
+                return run_stdio(args) if args.stdio else run_http(args)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     return run_stdio(args) if args.stdio else run_http(args)
 
 
