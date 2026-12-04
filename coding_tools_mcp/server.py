@@ -1582,6 +1582,7 @@ class Runtime:
         shared_git_dir: Path | None = None,
         git_shared_write: bool = False,
         require_landlock: bool = False,
+        on_command_started: Callable[[CommandRun], None] | None = None,
     ) -> None:
         self.workspace = Workspace(workspace)
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
@@ -1608,6 +1609,7 @@ class Runtime:
         self._shared_git_dir = shared_git_dir
         self._git_shared_write = git_shared_write
         self._require_landlock = require_landlock
+        self._on_command_started = on_command_started
         if git_shared_write and (shared_git_dir is None or self.workspace_mutation.structured_only):
             raise ToolFailure("INVALID_ARGUMENT", "Shared Git writes require an unrestricted linked worktree.",
                               category="validation")
@@ -3837,6 +3839,8 @@ class Runtime:
                 except OSError:
                     pass
         assert command is not None
+        if self._on_command_started is not None:
+            self._on_command_started(command)
         start_reader_threads(command)
         start_command_watchdog(command)
         try:

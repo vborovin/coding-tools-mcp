@@ -166,6 +166,13 @@ def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
                   f"{', '.join(item.get('build_tools', [])) or '-'}")
         for warning in payload.get("warnings", []):
             print("WARNING: " + warning)
+    for resource in payload.get("resources", []):
+        owners = ", ".join(
+            item["workspace"] + (f" PID {item['pid']}" if "pid" in item else " (starting)")
+            for item in resource["owners"]
+        )
+        print(f"Ресурс {resource['name']}: {resource['used']}/{resource['limit']}"
+              + (f" - {owners}" if owners else ""))
     return 0
 
 
@@ -266,7 +273,7 @@ def _worktree_settings(
     inherited = {key: value for key, value in raw.items()
                  if key not in {"root", "description", "worktree_parent", "git_shared_write",
                                 "worktree_pool", "managed_worktree_git_write", "managed_worktree",
-                                "worktree_target_policy"}}
+                                "worktree_target_policy", "resource_rules"}}
     env_set = dict(parent.shell.set)
     if parent.worktree_target_policy == "shared":
         target = shared_cargo_target(parent)
@@ -284,6 +291,16 @@ def _worktree_settings(
 def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argparse.Namespace) -> None:
     if args.allow_network is not None:
         fields["allow_network"] = args.allow_network
+    if args.resource_rule or args.remove_resource_rule:
+        rules = {key: list(value) for key, value in fields.get("resource_rules", defaults.get("resource_rules", {})).items()}
+        for name in args.remove_resource_rule:
+            rules.pop(name, None)
+        for assignment in args.resource_rule:
+            name, sep, pattern = assignment.partition("=")
+            if not sep or not NAME.fullmatch(name) or not pattern:
+                raise ValueError("Ожидается --resource-rule NAME=REGEX")
+            rules[name] = list(dict.fromkeys((*rules.get(name, []), pattern)))
+        fields["resource_rules"] = rules
     for key, additions, removals in (
         ("exec_allow_roots", args.add_read_root, args.remove_read_root),
         ("exec_write_roots", args.add_write_root, args.remove_write_root),
@@ -320,7 +337,14 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
         with path.open("rb") as stream:
             document = tomllib.load(stream)
         entries = document["workspaces"]
-        if args.action in {"add", "update"}:
+        if args.action == "resource-limit":
+            document.setdefault("resources", {})[args.name] = {"limit": args.limit}
+            with _staged(path, document) as staged:
+                if args.dry_run:
+                    print(_toml({"resources": {args.name: {"limit": args.limit}}}).rstrip())
+                    return
+                os.replace(staged, path)
+        elif args.action in {"add", "update"}:
             if args.action == "add":
                 _new_name(args.name, entries)
                 root = Path(args.root).expanduser().resolve(strict=True)
@@ -421,6 +445,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
     sub.add_parser("validate")
+    resource_limit = sub.add_parser("resource-limit")
+    resource_limit.add_argument("name")
+    resource_limit.add_argument("limit", type=int)
+    resource_limit.add_argument("--dry-run", action="store_true")
     reconcile_parser = sub.add_parser("reconcile")
     reconcile_parser.add_argument("parent", nargs="?")
     reconcile_parser.add_argument("--json", action="store_true")
@@ -451,6 +479,8 @@ def main(argv: list[str] | None = None) -> int:
         action.add_argument("--remove-write-root", action="append", default=[])
         action.add_argument("--set-env", action="append", default=[])
         action.add_argument("--unset-env", action="append", default=[])
+        action.add_argument("--resource-rule", action="append", default=[])
+        action.add_argument("--remove-resource-rule", action="append", default=[])
         action.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
         action.add_argument("--dry-run", action="store_true", help="Проверить и показать запись без изменения конфигурации")
     remove = sub.add_parser("remove")

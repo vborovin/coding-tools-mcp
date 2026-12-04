@@ -31,3 +31,14 @@ description = "Другой репозиторий"
 # worktree_target_policy = "shared"
 # [workspaces.other.shell_env_set]
 # CARGO_TARGET_DIR = "/path/to/other/target"
+
+# Необязательные именованные ресурсы для тяжелых команд:
+# [resources.heavy]
+# limit = 1
+# [resources.project_build]
+# limit = 1
+# [workspaces.main.resource_rules]
+# heavy = ['\bcargo\b']
+# project_build = ['\bcargo\b']
+# [workspaces.other.resource_rules]
+# heavy = ['(?i)UnrealBuildTool|Build\.sh|RunUAT\.sh']

@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ from .server import (
     runtime_parent_fallback_root,
 )
 from .tool_results import make_tool_result
+from .workspace_resources import ResourceCoordinator
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
@@ -41,7 +42,7 @@ CONFIG_FIELDS = frozenset({
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
     "worktree_pool", "managed_worktree_git_write", "managed_worktree",
     "worktree_target_policy", "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
-    "shell_env_exclude", "shell_env_set",
+    "shell_env_exclude", "shell_env_set", "resource_rules",
 })
 TOOLS = (
     "server_info", "check_exec_environment", "read_file", "list_dir", "list_files",
@@ -93,6 +94,7 @@ class WorkspaceSpec:
     worktree_target_policy: str
     mutation: WorkspaceMutationPolicy
     shell: ShellEnvPolicy
+    resource_rules: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def shared_cargo_target(spec: WorkspaceSpec) -> Path:
@@ -120,6 +122,7 @@ class MultiConfig:
     default: str
     hot_reload: bool
     workspaces: dict[str, WorkspaceSpec]
+    resources: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def load(cls, filename: Path, *, target_path: Path | None = None) -> MultiConfig:
@@ -127,7 +130,18 @@ class MultiConfig:
         path = target_path.resolve() if target_path is not None else source
         with source.open("rb") as stream:
             doc = tomllib.load(stream)
-        _table(doc, frozenset({"server", "defaults", "workspaces"}), "TOML")
+        _table(doc, frozenset({"server", "defaults", "workspaces", "resources"}), "TOML")
+        resource_config = doc.get("resources", {})
+        if not isinstance(resource_config, dict):
+            raise ValueError("Некорректная таблица resources")
+        resources = {}
+        for name, value in resource_config.items():
+            if not NAME.fullmatch(name):
+                raise ValueError(f"Некорректное имя ресурса: {name}")
+            limit = _table(value, frozenset({"limit"}), name).get("limit")
+            if type(limit) is not int or not 1 <= limit <= 1024:
+                raise ValueError(f"Некорректный лимит ресурса: {name}")
+            resources[name] = limit
         server = _table(doc.get("server", {}), frozenset({
             "host", "port", "default_workspace", "hot_reload", "lazy_init",
         }), "server")
@@ -167,6 +181,18 @@ class MultiConfig:
             env_set = fields.get("shell_env_set", {})
             if not isinstance(env_set, dict) or not all(isinstance(v, str) for v in env_set.values()):
                 raise ValueError(f"Некорректный shell_env_set: {name}")
+            rules = _table(fields.get("resource_rules", {}), frozenset(resources), f"{name}.resource_rules")
+            parsed_rules = {}
+            for resource, patterns in rules.items():
+                values = _strings(patterns, f"{name}.resource_rules.{resource}")
+                if not values or len(values) > 32 or any(len(pattern) > 512 for pattern in values):
+                    raise ValueError(f"Некорректные правила ресурса: {name}/{resource}")
+                try:
+                    for pattern in values:
+                        re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(f"Некорректное выражение ресурса: {name}/{resource}") from exc
+                parsed_rules[resource] = values
             roots = tuple(str(_absolute(item)) for item in _strings(
                 fields.get("exec_write_roots", []), "exec_write_roots"
             ))
@@ -201,6 +227,7 @@ class MultiConfig:
                     _strings(fields.get("shell_env_exclude", []), "shell_env_exclude"),
                     dict(env_set),
                 ),
+                parsed_rules,
             )
         default = server.get("default_workspace", next(iter(specs)))
         if not isinstance(default, str) or default not in specs:
@@ -277,7 +304,14 @@ class MultiConfig:
                         or not external_path.is_relative_to(target.root) or external_path == target.root
                         or ".git" in external_path.relative_to(target.root).parts):
                         raise ValueError(f"Внешний каталог {name} пересекает workspace {other}")
-        return cls(path, host, port, default, hot, specs)
+        # Правила семейства действуют и на уже зарегистрированные worktree.
+        for name, spec in list(specs.items()):
+            if spec.worktree_parent:
+                inherited = dict(specs[spec.worktree_parent].resource_rules)
+                for resource, patterns in spec.resource_rules.items():
+                    inherited[resource] = tuple(dict.fromkeys((*inherited.get(resource, ()), *patterns)))
+                specs[name] = replace(spec, resource_rules=inherited)
+        return cls(path, host, port, default, hot, specs, resources)
 
 
 def _git_path(root: Path, option: str) -> Path:
@@ -426,6 +460,15 @@ class MultiRuntime(Runtime):
         self._closed = False
         self._reload_error: str | None = None
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
+        self._resources = ResourceCoordinator()
+        self._resource_local = threading.local()
+
+    def _bind_resource_command(self, command: Any) -> None:
+        # Вызывается в том же потоке, который запускает команду, после регистрации процесса.
+        lease = getattr(self._resource_local, "lease", None)
+        if lease is not None:
+            with self._lock:
+                lease.command = command
 
     def _refresh(self, *, retain_for: str | None = None) -> None:
         # Публикуем целиком проверенный снимок: смешивание старых и новых
@@ -472,7 +515,7 @@ class MultiRuntime(Runtime):
             self._reload_error = str(exc)
 
     def _workspace_busy(self, name: str) -> bool:
-        if self._workspace_calls.get(name, 0):
+        if self._workspace_calls.get(name, 0) or self._resources.busy(name):
             return True
         runtime = self._runtimes.get(name)
         if runtime is None:
@@ -518,6 +561,7 @@ class MultiRuntime(Runtime):
             require_landlock=True, auth_token=self.auth_token,
             oauth_config=self.oauth_config, transport=self._transport,
             event_log_dir=Path(self._event_root) / name if self._event_root else None,
+            on_command_started=self._bind_resource_command,
         )
         self._runtimes[name] = runtime
         self._root_ids[name] = identity
@@ -544,6 +588,8 @@ class MultiRuntime(Runtime):
             commands = []
             entries = []
             paths = []
+            resource_status = self._resources.status(self.config.resources)
+            resource_owners = {owner["workspace"] for item in resource_status for owner in item["owners"]}
             for name, spec in self.config.workspaces.items():
                 runtime = self._runtimes.get(name)
                 running = []
@@ -560,7 +606,8 @@ class MultiRuntime(Runtime):
                 pending = ("remove" if name in self._pending_removals else
                            "update" if name in self._pending_updates else None)
                 state = ("draining" if pending else "admin" if name in self._admin_busy else
-                         "busy" if calls or running or starting else "ready" if runtime else "idle")
+                         "busy" if calls or running or starting or name in resource_owners
+                         else "ready" if runtime else "idle")
                 entries.append({"name": name, "state": state, "active_calls": calls,
                                 "active_commands": len(running), "starting_commands": starting,
                                 "policy_current": desired is not None and desired.workspaces.get(name) == spec,
@@ -570,7 +617,8 @@ class MultiRuntime(Runtime):
                 if spec.worktree_pool:
                     paths.append(str(spec.worktree_pool))
             payload = {"ok": True, "pid": os.getpid(), "landlock": landlock_status_payload(),
-                       "workspaces": entries, "active_commands": len(commands)}
+                       "workspaces": entries, "active_commands": len(commands),
+                       "resources": resource_status}
             if self._reload_error or desired != self.config:
                 # Текст ошибки может включать значения TOML; не отдавать его в диагностике.
                 payload["configuration_pending"] = True
@@ -680,6 +728,7 @@ class MultiRuntime(Runtime):
                      **({"worktree_parent": spec.worktree_parent, "managed_worktree": spec.managed_worktree}
                         if spec.worktree_parent else {}),
                      **({"worktree_creation_enabled": True} if spec.worktree_pool else {}),
+                     **({"resource_groups": sorted(spec.resource_rules)} if spec.resource_rules else {}),
                      **({"state": "draining", "pending_action": "remove"} if key in self._pending_removals else {}),
                      **({"state": "draining", "pending_action": "update"} if key in self._pending_updates else {})}
                     for key, spec in self.config.workspaces.items()
@@ -712,10 +761,25 @@ class MultiRuntime(Runtime):
                         "category": "environment", "retryable": True, "details": {"workspace": selected},
                     },
                 }, is_error=True)
+            lease = None
+            if name == "exec_command" and isinstance(args.get("cmd"), str):
+                rules = self.config.workspaces[selected].resource_rules
+                groups = self._resources.matching(rules, args["cmd"])
+                lease, blocked = self._resources.acquire(selected, groups, self.config.resources)
+                if blocked:
+                    return make_tool_result(name, {
+                        "ok": False, "error": {
+                            "code": "RESOURCE_BUSY",
+                            "message": "Заняты ресурсы: " + ", ".join(item["name"] for item in blocked),
+                            "category": "runtime", "retryable": True,
+                            "details": {"resources": blocked},
+                        },
+                    }, is_error=True)
             self._active_calls += 1
             self._workspace_calls[selected] = self._workspace_calls.get(selected, 0) + 1
         # Не держим блокировку реестра во время выполнения инструмента.
         try:
+            self._resource_local.lease = lease
             if name == "workspace_context":
                 if args:
                     raise JsonRpcError(-32602, "Неизвестные аргументы workspace_context")
@@ -729,7 +793,11 @@ class MultiRuntime(Runtime):
                 }, is_error=False)
             return _result(name, runtime.call_tool(name, args, context=context), selected)
         finally:
+            self._resource_local.lease = None
             with self._idle:
+                if lease is not None:
+                    lease.in_call = False
+                self._resources.reap()
                 self._active_calls -= 1
                 self._workspace_calls[selected] -= 1
                 if not self._workspace_calls[selected]:
