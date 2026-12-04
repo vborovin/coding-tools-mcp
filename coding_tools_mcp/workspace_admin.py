@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Iterator
 
-from .multi_workspace import MultiConfig, NAME, linked_git_dir
+from .multi_workspace import MultiConfig, NAME, WorkspaceSpec, linked_git_dir
 
 
 @contextlib.contextmanager
@@ -106,6 +106,30 @@ def _delete_entry(name: str, config: MultiConfig, entries: dict[str, Any]) -> No
     del entries[name]
 
 
+def _worktree_settings(
+    parent: WorkspaceSpec, raw: dict[str, Any], root: Path,
+) -> dict[str, Any]:
+    """Единое наследование политики при создании через CLI и MCP."""
+    from .multi_workspace import shared_cargo_target
+
+    inherited = {key: value for key, value in raw.items()
+                 if key not in {"root", "description", "worktree_parent", "git_shared_write",
+                                "worktree_pool", "managed_worktree_git_write", "managed_worktree",
+                                "worktree_target_policy"}}
+    env_set = dict(parent.shell.set)
+    if parent.worktree_target_policy == "shared":
+        target = shared_cargo_target(parent)
+        if not target.is_dir():
+            raise ValueError(f"Сначала создайте общий CARGO_TARGET_DIR: {target}")
+        env_set["CARGO_TARGET_DIR"] = str(target)
+        inherited["shell_env_set"] = env_set
+        inherited["exec_write_roots"] = list(dict.fromkeys((*parent.exec_write_roots, str(target))))
+    elif parent.worktree_target_policy == "isolated" and "CARGO_TARGET_DIR" in env_set:
+        env_set["CARGO_TARGET_DIR"] = str(root / "target")
+        inherited["shell_env_set"] = env_set
+    return inherited
+
+
 def _edit(path: Path, args: argparse.Namespace) -> None:
     with config_lock(path, "edit"):
         config = MultiConfig.load(path)
@@ -139,18 +163,11 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
                 raise ValueError("Некорректная ветка или ревизия")
             _git(parent.root, "check-ref-format", "--branch", args.branch)
             commit = _git(parent.root, "rev-parse", "--verify", args.start + "^{commit}").strip()
-            inherited = {key: value for key, value in entries[args.parent].items()
-                         if key not in {"root", "description", "worktree_parent", "git_shared_write",
-                                        "worktree_pool", "managed_worktree_git_write", "managed_worktree"}}
+            inherited = _worktree_settings(parent, entries[args.parent], root)
             entries[args.name] = {
                 **inherited, "root": str(root), "description": args.description or f"Worktree {args.branch}",
                 "worktree_parent": args.parent, "git_shared_write": args.git_shared_write,
             }
-            # Не наследуем абсолютный target основного рабочего дерева.
-            env_set = dict(parent.shell.set)
-            if "CARGO_TARGET_DIR" in env_set:
-                env_set["CARGO_TARGET_DIR"] = str(root / "target")
-                entries[args.name]["shell_env_set"] = env_set
             with _staged(path, document) as staged:
                 _git(parent.root, "worktree", "add", "-b", args.branch, "--", str(root), commit)
                 try:
@@ -310,13 +327,7 @@ def remote_worktree(snapshot: MultiConfig, action: str, args: dict[str, str]) ->
                     raise ValueError("Некорректная ветка или ревизия")
                 if child.exists() or child.is_symlink():
                     raise ValueError("Каталог worktree уже существует")
-                inherited = {key: value for key, value in entries[parent_name].items()
-                             if key not in {"root", "description", "worktree_parent", "git_shared_write",
-                                            "worktree_pool", "managed_worktree_git_write", "managed_worktree"}}
-                env_set = dict(parent.shell.set)
-                if "CARGO_TARGET_DIR" in env_set:
-                    env_set["CARGO_TARGET_DIR"] = str(child / "target")
-                    inherited["shell_env_set"] = env_set
+                inherited = _worktree_settings(parent, entries[parent_name], child)
                 entries[name] = {
                     **inherited, "root": str(child),
                     "description": args.get("description") or f"Worktree {branch}",

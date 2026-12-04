@@ -27,3 +27,7 @@ description = "Другой репозиторий"
 # Для автономного создания worktree через MCP оператор заранее создает отдельный каталог:
 # worktree_pool = "/path/to/other-worktrees"
 # managed_worktree_git_write = true
+# Cargo: isolated (по умолчанию), shared или inherit.
+# worktree_target_policy = "shared"
+# [workspaces.other.shell_env_set]
+# CARGO_TARGET_DIR = "/path/to/other/target"

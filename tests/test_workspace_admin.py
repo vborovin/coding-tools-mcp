@@ -113,3 +113,109 @@ class WorkspaceAdminTests(unittest.TestCase):
         })
         self.assertTrue(result["isError"])
         self.assertEqual(result["structuredContent"]["error"]["code"], "WORKTREE_DENIED")
+
+    def configure_cargo(self, policy: str, *, target: Path | None = None, pool: Path | None = None) -> Path:
+        target = target or self.repo / "target"
+        target.mkdir(parents=True, exist_ok=True)
+        cargo_home = self.root / "cargo-cache"
+        cargo_home.mkdir(exist_ok=True)
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write(f'worktree_target_policy = "{policy}"\n')
+            stream.write(f'exec_write_roots = ["{cargo_home.as_posix()}"]\n')
+            if pool:
+                stream.write(f'worktree_pool = "{pool.as_posix()}"\n')
+                stream.write('managed_worktree_git_write = true\n')
+            stream.write(f'\n[workspaces.main.shell_env_set]\nCARGO_TARGET_DIR = "{target.as_posix()}"\n')
+            stream.write(f'CARGO_HOME = "{cargo_home.as_posix()}"\n')
+        return target
+
+    def test_cli_shared_target_does_not_expand_other_permissions(self) -> None:
+        target = self.configure_cargo("shared")
+        child = self.root / "task"
+        self.assertEqual(self.cli("worktree-add", "main", "task", str(child),
+                                  "--branch", "feature/shared"), 0)
+        config = MultiConfig.load(self.config)
+        spec = config.workspaces["task"]
+        self.assertEqual(spec.shell.set["CARGO_TARGET_DIR"], str(target))
+        self.assertEqual(spec.shell.set["CARGO_HOME"], str(self.root / "cargo-cache"))
+        self.assertEqual(set(spec.exec_write_roots), {str(target), str(self.root / "cargo-cache")})
+        self.assertFalse(spec.allow_cross_workspace_write)
+        self.assertFalse((child / "target").exists())
+        self.assertEqual(self.cli("worktree-remove", "task"), 0)
+        self.assertTrue(target.is_dir())
+
+    def test_cli_inherit_does_not_add_target_permission(self) -> None:
+        target = self.configure_cargo("inherit")
+        child = self.root / "task"
+        self.assertEqual(self.cli("worktree-add", "main", "task", str(child),
+                                  "--branch", "feature/inherit"), 0)
+        spec = MultiConfig.load(self.config).workspaces["task"]
+        self.assertEqual(spec.shell.set["CARGO_TARGET_DIR"], str(target))
+        self.assertNotIn(str(target), spec.exec_write_roots)
+        self.assertEqual(spec.shell.set["CARGO_HOME"], str(self.root / "cargo-cache"))
+
+    def test_shared_target_requires_valid_path(self) -> None:
+        target = self.configure_cargo("shared")
+        original = self.config.read_text(encoding="utf-8")
+        for bad in (self.repo, self.repo / ".git", self.root / "unapproved", Path("relative")):
+            with self.subTest(target=bad):
+                self.config.write_text(original.replace(str(target), str(bad)), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    MultiConfig.load(self.config)
+
+    def test_shared_target_must_exist_before_creating(self) -> None:
+        target = self.configure_cargo("shared")
+        target.rmdir()
+        child = self.root / "task"
+        self.assertEqual(self.cli("worktree-add", "main", "task", str(child),
+                                  "--branch", "feature/missing"), 2)
+        self.assertFalse(child.exists())
+        self.assertNotIn("task", MultiConfig.load(self.config).workspaces)
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_remote_shared_target_writable_from_two_worktrees(self) -> None:
+        # Проверяем реальную изоляцию Landlock через обычный файл проекта.
+        # Явные абсолютные пути в командах по-прежнему запрещены политикой safe.
+        probe = self.repo / "probe.py"
+        probe.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "target = Path(os.environ['CARGO_TARGET_DIR'])\n"
+            "(target / sys.argv[1]).touch()\n"
+            "try:\n"
+            "    (target.parent / 'outside-target').touch()\n"
+            "except PermissionError:\n"
+            "    print('outside denied')\n"
+            "else:\n"
+            "    raise AssertionError('outside write allowed')\n",
+            encoding="utf-8",
+        )
+        self.git("add", "probe.py")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "probe")
+        pool = self.root / "pool"
+        pool.mkdir()
+        target = self.configure_cargo("shared", pool=pool)
+        runtime = MultiRuntime(MultiConfig.load(self.config), RuntimePolicy("safe", ShellEnvPolicy(), False))
+        self.addCleanup(runtime.close)
+        for name in ("first", "second"):
+            result = runtime.call_tool("worktree_create", {
+                "workspace": "main", "name": name, "branch": f"feature/{name}",
+            })
+            self.assertFalse(result["isError"], result)
+            spec = runtime.config.workspaces[name]
+            self.assertEqual(spec.shell.set["CARGO_TARGET_DIR"], str(target))
+            self.assertIn(str(target), spec.exec_write_roots)
+            self.assertFalse(spec.allow_cross_workspace_write)
+            marker = target / name
+            result = runtime.call_tool("exec_command", {
+                "workspace": name, "cmd": f"python -B probe.py {name}",
+                "yield_time_ms": 1000,
+            })["structuredContent"]
+            self.assertEqual(result["exit_code"], 0, result)
+            self.assertTrue(marker.exists())
+            self.assertFalse((pool / name / "target").exists())
+            self.assertFalse((self.repo / "outside-target").exists())
+        for name in ("first", "second"):
+            result = runtime.call_tool("worktree_remove", {"workspace": name})
+            self.assertFalse(result["isError"], result)
+            self.assertTrue((target / name).exists())

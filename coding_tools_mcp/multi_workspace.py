@@ -37,7 +37,7 @@ CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
     "worktree_pool", "managed_worktree_git_write", "managed_worktree",
-    "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
+    "worktree_target_policy", "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
     "shell_env_exclude", "shell_env_set",
 })
 TOOLS = (
@@ -87,8 +87,26 @@ class WorkspaceSpec:
     worktree_pool: Path | None
     managed_worktree_git_write: bool
     managed_worktree: bool
+    worktree_target_policy: str
     mutation: WorkspaceMutationPolicy
     shell: ShellEnvPolicy
+
+
+def shared_cargo_target(spec: WorkspaceSpec) -> Path:
+    """Общий target задается оператором, а не аргументами MCP."""
+    value = spec.shell.set.get("CARGO_TARGET_DIR")
+    if not value or not Path(value).is_absolute():
+        raise ValueError("Политика shared требует абсолютный CARGO_TARGET_DIR в shell_env_set")
+    target = _absolute(value)
+    if target == spec.root or spec.root.is_relative_to(target) or ".git" in target.parts:
+        raise ValueError("Общий CARGO_TARGET_DIR не может быть корнем проекта или каталогом Git")
+    if spec.mutation.structured_only:
+        raise ValueError("Политика shared не поддерживает structured-only")
+    if not target.is_relative_to(spec.root) and not any(
+        target.is_relative_to(Path(root)) for root in spec.exec_write_roots
+    ):
+        raise ValueError("Внешний общий CARGO_TARGET_DIR должен быть разрешен родительским exec_write_roots")
+    return target
 
 
 @dataclass(frozen=True)
@@ -158,6 +176,9 @@ class MultiConfig:
             pool = _absolute(fields["worktree_pool"]) if "worktree_pool" in fields else None
             managed_write = fields.get("managed_worktree_git_write", False)
             managed = fields.get("managed_worktree", False)
+            target_policy = fields.get("worktree_target_policy", "isolated")
+            if target_policy not in ("shared", "isolated", "inherit"):
+                raise ValueError(f"Некорректный worktree_target_policy: {name}")
             if (type(managed_write) is not bool or type(managed) is not bool
                 or (pool is not None and parent is not None)
                 or (managed_write and (pool is None or mutation == "structured-only"))
@@ -169,7 +190,7 @@ class MultiConfig:
                 raise ValueError(f"Некорректная политика worktree: {name}")
             specs[name] = WorkspaceSpec(
                 root, description, mode, network, roots, read_roots, cross, parent, shared,
-                pool, managed_write, managed,
+                pool, managed_write, managed, target_policy,
                 WorkspaceMutationPolicy(mutation, _strings(fields.get("write_paths", []), "write_paths")),
                 ShellEnvPolicy(
                     inherit,
@@ -190,6 +211,17 @@ class MultiConfig:
         if event_dir:
             private_dirs.append(Path(event_dir).expanduser().resolve())
         for name, spec in specs.items():
+            if spec.worktree_parent is None and spec.worktree_target_policy == "shared":
+                cargo_target = shared_cargo_target(spec)
+                if any(_overlap(cargo_target, item) for item in private_dirs) or any(
+                    item.is_relative_to(cargo_target) for item in protected
+                ):
+                    raise ValueError(f"Общий target {name} пересекает служебные данные MCP")
+                for other, entry in specs.items():
+                    if other != name and _overlap(cargo_target, entry.root):
+                        raise ValueError(f"Общий target {name} пересекает workspace {other}")
+                    if entry.worktree_pool is not None and _overlap(cargo_target, entry.worktree_pool):
+                        raise ValueError(f"Общий target {name} пересекает каталог worktree {other}")
             if spec.worktree_pool is not None:
                 pool = spec.worktree_pool
                 if any(_overlap(pool, item) for item in private_dirs) or any(
@@ -230,7 +262,15 @@ class MultiConfig:
                         raise ValueError(f"Внешний каталог {name} пересекает служебные данные MCP")
                     if not _overlap(external_path, target.root):
                         continue
-                    if (name == other or not spec.allow_cross_workspace_write
+                    # Разрешаем только точно заданный общий target родительского
+                    # проекта, не расширяя allow_cross_workspace_write для потомка.
+                    shared_target = (
+                        spec.worktree_parent == other
+                        and target.worktree_target_policy == "shared"
+                        and external_path == shared_cargo_target(target)
+                        and spec.shell.set.get("CARGO_TARGET_DIR") == str(external_path)
+                    )
+                    if (name == other or not (spec.allow_cross_workspace_write or shared_target)
                         or not external_path.is_relative_to(target.root) or external_path == target.root
                         or ".git" in external_path.relative_to(target.root).parts):
                         raise ValueError(f"Внешний каталог {name} пересекает workspace {other}")
