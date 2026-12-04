@@ -7065,6 +7065,20 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                     return
                 self.send_json(health(), head_only=head_only)
                 return
+        if normalized in {"/diagnostics/status", "/diagnostics/resources"}:
+            diagnostics = getattr(self.runtime, "diagnostics_payload", None)
+            if callable(diagnostics):
+                # Локальный административный интерфейс не предназначен для браузеров и прокси.
+                bind_host, bind_port = self.server.server_address[:2]
+                local_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+                if self.headers.get("Host") != f"{local_host}:{bind_port}" or self.headers.get("Origin"):
+                    self.send_json({"error": "Local diagnostics only"}, status=403, head_only=head_only)
+                    return
+                if not self.is_authorized():
+                    self.send_unauthorized(head_only=head_only)
+                    return
+                self.send_json(diagnostics(normalized.rsplit("/", 1)[-1]), head_only=head_only)
+                return
         if normalized in {"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"}:
             self.send_json(server_card_payload(self.runtime, oauth_base_url=self.oauth_base_url()), head_only=head_only)
             return

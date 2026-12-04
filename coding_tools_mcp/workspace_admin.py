@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -72,6 +74,99 @@ def _prepare_directories(spec: WorkspaceSpec) -> list[Path]:
             raise ValueError(f"Вместо каталога существует файл: {directory}")
         missing.append(directory)
     return missing
+
+
+def _live_diagnostics(config: MultiConfig, kind: str) -> dict[str, Any]:
+    host = f"[{config.host}]" if ":" in config.host else config.host
+    request = urllib.request.Request(f"http://{host}:{config.port}/diagnostics/{kind}")
+    token = os.environ.get("CODING_TOOLS_MCP_AUTH_TOKEN")
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    # Только loopback, без системного HTTP proxy и перенаправлений.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=5) as response:
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("Ответ диагностики слишком большой")
+            data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"Диагностика MCP недоступна: HTTP {exc.code}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError("Не удалось получить диагностику MCP через loopback") from exc
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        raise ValueError("Некорректный ответ диагностики MCP")
+    return data
+
+
+def _gib(value: Any) -> str:
+    return f"{value / 1024**3:.2f} GiB" if isinstance(value, int) else "н/д"
+
+
+def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
+    from .workspace_diagnostics import doctor_workspace
+
+    if args.action == "doctor":
+        names = [args.name] if args.name else list(config.workspaces)
+        if any(name not in config.workspaces for name in names):
+            raise ValueError("Неизвестный workspace")
+        try:
+            live = _live_diagnostics(config, "status")
+            active = {item["name"]: item for item in live["workspaces"]}
+        except ValueError:
+            live = None
+            active = {}
+        reports = [doctor_workspace(config.workspaces[name], config=config, name=name) for name in names]
+        for report in reports:
+            item = active.get(report["workspace"])
+            report["checks"].append({
+                "check": "active_policy", "status": "ok" if item and item["policy_current"] else "warning",
+                "detail": item["state"] if item else "Живая конфигурация недоступна",
+            })
+        payload = {"ok": all(report["ok"] for report in reports), "server_online": live is not None,
+                   "reports": reports}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            for report in reports:
+                print(report["workspace"] + " (статическая диагностика хоста)")
+                for item in report["checks"]:
+                    print(f"  {item['status'].upper()} {item['check']} {item.get('detail', '')}".rstrip())
+        return 0 if payload["ok"] else 2
+    payload = _live_diagnostics(config, args.action)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "status":
+        print(f"MCP online, PID {payload['pid']}, активных команд: {payload['active_commands']}")
+        for item in payload["workspaces"]:
+            state = item["state"]
+            if item.get("pending_action"):
+                state += "/" + item["pending_action"]
+            policy = "актуальна" if item["policy_current"] else "не подтверждена"
+            print(f"{item['name']}\t{state}\tкоманд: {item['active_commands']}\t"
+                  f"вызовов: {item['active_calls']}\tполитика: {policy}")
+        if payload.get("configuration_pending"):
+            print("Конфигурация ожидает применения или содержит ошибку")
+    else:
+        mem = payload["memory"]
+        print(f"CPU: {payload.get('cpu_count')}, load: {payload.get('load_average', 'н/д')}")
+        print(f"RAM доступно: {_gib(mem.get('ram_available_bytes'))} / {_gib(mem.get('ram_total_bytes'))}")
+        print(f"Swap свободно: {_gib(mem.get('swap_free_bytes'))} / {_gib(mem.get('swap_total_bytes'))}")
+        print(f"RSS сервера: {_gib(payload.get('server_rss_bytes'))}")
+        for disk in payload["disks"]:
+            print(f"Диск {disk['path']}: {_gib(disk['free_bytes'])} / {_gib(disk['total_bytes'])} свободно")
+        for item in payload["commands"]:
+            print(f"{item['workspace']} PID {item['pid']}: {item['elapsed_seconds']} с, "
+                  f"RSS {_gib(item.get('rss_bytes'))}, CPU-сек {item.get('cpu_seconds', 'н/д')}, "
+                  f"{', '.join(item.get('build_tools', [])) or '-'}")
+        for warning in payload.get("warnings", []):
+            print("WARNING: " + warning)
+    return 0
 
 
 @contextlib.contextmanager
@@ -326,6 +421,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
     sub.add_parser("validate")
+    for action_name in ("status", "doctor", "resources"):
+        diagnostic = sub.add_parser(action_name)
+        diagnostic.add_argument("--json", action="store_true")
+        if action_name == "doctor":
+            diagnostic.add_argument("name", nargs="?")
     presets = sub.add_parser("presets")
     presets.add_argument("--presets-file", type=Path)
     add = sub.add_parser("add")
@@ -367,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
             for name, spec in config.workspaces.items():
                 suffix = " (default)" if name == config.default else ""
                 print(f"{name}{suffix}\t{spec.root}\t{spec.description}")
+        elif args.action in {"status", "doctor", "resources"}:
+            return _diagnostics(config, args)
         elif args.action == "presets":
             for name in sorted(_load_presets(_preset_path(path, args))):
                 print(name)

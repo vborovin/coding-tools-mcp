@@ -531,6 +531,53 @@ class MultiRuntime(Runtime):
                 payload["warnings"] = [self._reload_error]
             return payload
 
+    def diagnostics_payload(self, kind: str) -> dict[str, Any]:
+        from .workspace_diagnostics import resource_snapshot
+        from .server import landlock_status_payload
+
+        with self._lock:
+            self._refresh()
+            try:
+                desired = MultiConfig.load(self.config.path)
+            except (OSError, ValueError, RuntimeError):
+                desired = None
+            commands = []
+            entries = []
+            paths = []
+            for name, spec in self.config.workspaces.items():
+                runtime = self._runtimes.get(name)
+                running = []
+                starting = 0
+                if runtime is not None:
+                    with runtime.commands_lock:
+                        starting = runtime.starting_commands
+                        running = [
+                            {"workspace": name, "command_id": _wrap(command.command_id, name),
+                             "pid": command.process.pid, "elapsed_seconds": round(max(0, time.time() - command.started_at), 1)}
+                            for command in runtime.commands.values() if command.process.poll() is None
+                        ]
+                calls = self._workspace_calls.get(name, 0)
+                pending = ("remove" if name in self._pending_removals else
+                           "update" if name in self._pending_updates else None)
+                state = ("draining" if pending else "admin" if name in self._admin_busy else
+                         "busy" if calls or running or starting else "ready" if runtime else "idle")
+                entries.append({"name": name, "state": state, "active_calls": calls,
+                                "active_commands": len(running), "starting_commands": starting,
+                                "policy_current": desired is not None and desired.workspaces.get(name) == spec,
+                                **({"pending_action": pending} if pending else {})})
+                commands.extend(running)
+                paths.extend([str(spec.root), *spec.exec_write_roots])
+                if spec.worktree_pool:
+                    paths.append(str(spec.worktree_pool))
+            payload = {"ok": True, "pid": os.getpid(), "landlock": landlock_status_payload(),
+                       "workspaces": entries, "active_commands": len(commands)}
+            if self._reload_error or desired != self.config:
+                # Текст ошибки может включать значения TOML; не отдавать его в диагностике.
+                payload["configuration_pending"] = True
+        if kind == "resources":
+            payload.update(resource_snapshot(commands, paths))
+        return payload
+
     def exposed_tool_names(self) -> list[str]:
         return list(TOOLS)
 
