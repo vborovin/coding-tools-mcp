@@ -78,6 +78,21 @@ kernel, or `--permission-mode dangerous` — the mode is reported with
 and in `check_exec_environment`; the server also prints a startup warning,
 rather than claiming a restriction that is not in force.
 
+## External read arguments (Linux)
+
+Explicitly configured read roots (`CODING_TOOLS_MCP_EXEC_ALLOW_ROOTS` or
+`exec_allow_roots` in multi-workspace mode) also permit existing absolute
+arguments to `cat`, `head`, `tail`, `ls`, `stat`, `wc`, `grep`,
+`egrep`, and `fgrep`. Both the supplied path and its canonical target must
+belong to the configured directory. Traversal and escaping symlinks are
+rejected. Built-in toolchain roots alone do not enable this exception.
+Redirection targets, other commands and direct file tools retain their
+existing restrictions. These explicit external reads require Landlock ABI 3
+or newer and fail closed if the ruleset cannot be installed.
+
+For example, adding `/proc` permits `cat /proc/meminfo`. This also exposes
+host process information to commands, so enable only the required roots.
+
 ## External writable roots (Linux)
 
 The server operator may set `CODING_TOOLS_MCP_EXEC_WRITE_ROOTS` to an

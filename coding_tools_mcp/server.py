@@ -289,6 +289,8 @@ PATH_ARGUMENT_COMMANDS = {
     "wc",
 }
 PATTERN_THEN_PATH_COMMANDS = {"grep", "egrep", "fgrep", "rg", "sed", "awk"}
+# Только команды чтения без встроенных операций записи или запуска скриптов.
+EXTERNAL_READ_COMMANDS = {"cat", "head", "tail", "ls", "stat", "wc", "grep", "egrep", "fgrep"}
 SCRIPT_COMMANDS = {"bash", "sh", "zsh", "python", "python3", "node", "ruby", "perl"}
 ENV_OPTIONS_WITH_ARGUMENT = {
     "-u",
@@ -1574,6 +1576,13 @@ class Runtime:
         workspace_mutation: WorkspaceMutationPolicy | None = None,
         transport: str = "stdio",
         command_manager: WorkspaceCommandManager | None = None,
+        exec_write_roots: tuple[str, ...] | None = None,
+        event_log_dir: Path | None = None,
+        exec_allow_roots: tuple[str, ...] | None = None,
+        shared_git_dir: Path | None = None,
+        git_shared_write: bool = False,
+        require_landlock: bool = False,
+        on_command_started: Callable[[CommandRun], None] | None = None,
     ) -> None:
         self.workspace = Workspace(workspace)
         self.workspace_mutation = workspace_mutation or WorkspaceMutationPolicy()
@@ -1595,7 +1604,15 @@ class Runtime:
             )
         self.permission_mode = permission_mode
         self.capabilities = PERMISSION_MODE_CAPABILITIES[permission_mode]
-        self._exec_write_roots = self._resolve_exec_write_roots()
+        self._exec_write_roots = self._resolve_exec_write_roots(exec_write_roots)
+        self._exec_allow_roots = exec_allow_roots
+        self._shared_git_dir = shared_git_dir
+        self._git_shared_write = git_shared_write
+        self._require_landlock = require_landlock
+        self._on_command_started = on_command_started
+        if git_shared_write and (shared_git_dir is None or self.workspace_mutation.structured_only):
+            raise ToolFailure("INVALID_ARGUMENT", "Shared Git writes require an unrestricted linked worktree.",
+                              category="validation")
         self.dangerously_skip_all_permissions = self.capabilities.skip_all_permissions
         # Computed after the permission mode resolves: `gated_by` names a
         # runtime property, and one of the gates is the permission mode.
@@ -1672,7 +1689,13 @@ class Runtime:
         )
         self.telemetry = SessionTelemetry(permission_mode=self.permission_mode, transport=transport)
         self._tool_handlers = {name: getattr(self, name) for name in TOOL_REGISTRY}
-        self._event_journal = ToolEventJournal.from_env()
+        if event_log_dir is None:
+            self._event_journal = ToolEventJournal.from_env()
+        else:
+            try:
+                self._event_journal = ToolEventJournal(event_log_dir)
+            except (OSError, ValueError):
+                self._event_journal = None
         self._journal_instance_id = secrets.token_hex(16) if self._event_journal else None
 
     def _set_runtime_dir(self, runtime_dir: Path) -> None:
@@ -1786,11 +1809,12 @@ class Runtime:
     def landlock_enabled(self) -> bool:
         return self.capabilities.landlock
 
-    def _resolve_exec_write_roots(self) -> tuple[Path, ...]:
+    def _resolve_exec_write_roots(self, configured: tuple[str, ...] | None = None) -> tuple[Path, ...]:
         """Разрешенные оператором внешние каталоги только для exec_command."""
-        raw = os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "")
+        if configured is None:
+            configured = tuple(os.environ.get(f"{ENV_PREFIX}_EXEC_WRITE_ROOTS", "").split(os.pathsep))
         roots: list[Path] = []
-        for entry in raw.split(os.pathsep):
+        for entry in configured:
             if not entry.strip():
                 continue
             try:
@@ -1831,6 +1855,10 @@ class Runtime:
                     category="security",
                 ) from exc
         roots = [self.runtime_dir, *self._exec_write_roots]
+        if self._shared_git_dir is not None and self._git_shared_write:
+            if self._shared_git_dir.resolve(strict=True) != self._shared_git_dir:
+                raise ToolFailure("SANDBOX_UNAVAILABLE", "Shared Git directory changed.", category="security")
+            roots.append(self._shared_git_dir)
         if self.workspace_mutation.structured_only:
             roots.extend(self._ensure_workspace_write_paths())
         return roots
@@ -2046,6 +2074,9 @@ class Runtime:
             "tmpdir": str(self.command_tmp_dir()),
             "cache_dir": str(self.cache_dir),
             "exec_write_roots": [str(root) for root in self._exec_write_roots],
+            **({"exec_allow_roots": list(self._exec_allow_roots)} if self._exec_allow_roots is not None else {}),
+            **({"shared_git_dir": str(self._shared_git_dir), "git_shared_write": self._git_shared_write}
+               if self._shared_git_dir is not None else {}),
         }
 
     def _landlock_enforced(self, landlock: dict[str, Any]) -> bool:
@@ -3680,7 +3711,7 @@ class Runtime:
         workdir = self.resolve_existing(str(workdir_arg))
         if not workdir.path.is_dir():
             raise ToolFailure("NOT_A_DIRECTORY", "workdir is not a directory.", category="validation")
-        self._check_command_policy(cmd, args)
+        external_read = self._check_command_policy(cmd, args)
         timeout_ms = int(args.get("timeout_ms", DEFAULT_PROCESS_LIFETIME_MS))
         yield_ms = int(args.get("yield_time_ms", DEFAULT_YIELD_MS))
         max_output_bytes = int(args.get("max_output_bytes", 65536))
@@ -3696,23 +3727,25 @@ class Runtime:
         popen_cmd: Any = cmd
         popen_shell = True
         popen_extra = process_group_popen_kwargs()
-        if self._exec_write_roots and not self.landlock_enabled():
+        require_landlock = bool(self._exec_write_roots or self._require_landlock or external_read)
+        if require_landlock and not self.landlock_enabled():
             raise ToolFailure(
                 "SANDBOX_UNAVAILABLE",
-                "External write roots require enabled Landlock.",
+                "External command access requires enabled Landlock.",
                 category="security",
             )
         if self.landlock_enabled():
             try:
-                if self._exec_write_roots and landlock_abi_version() < 3:
+                if require_landlock and landlock_abi_version() < 3:
                     raise ToolFailure(
                         "SANDBOX_UNAVAILABLE",
-                        "External write roots require Landlock ABI 3 or newer.",
+                        "External command access requires Landlock ABI 3 or newer.",
                         category="security",
                     )
                 landlock_fd = open_landlock_ruleset(
                     self.workspace.root,
-                    guard_allow_roots(),
+                    [*guard_allow_roots(self._exec_allow_roots),
+                     *([str(self._shared_git_dir)] if self._shared_git_dir is not None else [])],
                     write_roots=self.landlock_write_roots(),
                     workspace_writable=not self.workspace_mutation.structured_only,
                 )
@@ -3721,7 +3754,7 @@ class Runtime:
                 popen_extra["pass_fds"] = (landlock_fd,)
                 landlock_confined = True
             except ToolFailure as exc:
-                if exc.code != "SANDBOX_UNAVAILABLE" or self._exec_write_roots:
+                if exc.code != "SANDBOX_UNAVAILABLE" or require_landlock:
                     raise
                 landlock_warning = landlock_unavailable_warning(exc)
         mutation = self.workspace_mutation_payload()
@@ -3806,6 +3839,8 @@ class Runtime:
                 except OSError:
                     pass
         assert command is not None
+        if self._on_command_started is not None:
+            self._on_command_started(command)
         start_reader_threads(command)
         start_command_watchdog(command)
         try:
@@ -3850,10 +3885,10 @@ class Runtime:
                 return finish()
             time.sleep(0.02)
 
-    def _check_command_policy(self, cmd: str, args: dict[str, Any]) -> None:
+    def _check_command_policy(self, cmd: str, args: dict[str, Any]) -> bool:
         if self.dangerously_skip_all_permissions:
-            return
-        self._check_command_paths(cmd)
+            return False
+        external_read = self._check_command_paths(cmd)
         env = args.get("env", {})
         if isinstance(env, dict) and any(
             is_filtered_env_var(str(key), str(value)) for key, value in env.items()
@@ -3902,13 +3937,14 @@ class Runtime:
                 category="permission",
                 details={"permission": "network", "command": compact},
             )
+        return external_read
 
     def _add_exec_diagnostics(self, payload: dict[str, Any]) -> None:
         diagnostics = exec_output_diagnostics(payload)
         if diagnostics:
             payload["diagnostics"] = diagnostics
 
-    def _check_command_paths(self, cmd: str) -> None:
+    def _check_command_paths(self, cmd: str) -> bool:
         scannable = strip_heredoc_payloads(cmd)
         try:
             tokens = shlex_split(scannable)
@@ -3916,14 +3952,50 @@ class Runtime:
             tokens = scannable.split()
         for executable in command_executables(tokens):
             self._reject_setuid_executable(executable)
-        for candidate in explicit_command_path_candidates(tokens):
-            self._check_command_path_candidate(candidate)
+        external_read = False
+        for candidate, read_only in command_path_access_candidates(tokens):
+            external_read |= self._check_command_path_candidate(candidate, read_only=read_only)
+        return external_read
 
-    def _check_command_path_candidate(self, candidate: str) -> None:
+    def _is_configured_external_read_path(self, candidate: str) -> bool:
+        # Не использовать неявные системные корни Landlock как разрешение
+        # для абсолютных аргументов. Проверять только настройки оператора.
+        if not self.landlock_enabled() or not candidate.startswith("/") or "\\" in candidate:
+            return False
+        path = Path(candidate)
+        if ".." in path.parts:
+            return False
+        configured = self._exec_allow_roots
+        if configured is None:
+            configured = tuple(os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", "").split(os.pathsep))
+        try:
+            real = path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        for entry in configured:
+            if not entry.strip():
+                continue
+            try:
+                root = Path(entry).expanduser()
+                if not root.is_absolute():
+                    continue
+                canonical = root.resolve(strict=True)
+                if canonical == Path(canonical.anchor) or not canonical.is_dir():
+                    continue
+                if (
+                    (is_relative_to(path, root) or is_relative_to(path, canonical))
+                    and is_relative_to(real, canonical)
+                ):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return False
+
+    def _check_command_path_candidate(self, candidate: str, *, read_only: bool = False) -> bool:
         """Reject command path candidates that escape the workspace or cannot be checked safely."""
         candidate = candidate.strip()
         if not candidate or candidate in {"-", "--"}:
-            return
+            return False
 
         def escape_failure() -> ToolFailure:
             return ToolFailure(
@@ -3934,12 +4006,14 @@ class Runtime:
             )
 
         if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", candidate):
-            return
+            return False
         normalized = candidate.replace("\\", "/")
         if normalized in SPECIAL_DEVICE_PATHS:
-            return
+            return False
         if self.is_allowed_command_tmp_path(normalized):
-            return
+            return False
+        if read_only and self._is_configured_external_read_path(candidate):
+            return True
         if (
             normalized.startswith("/")
             or normalized.startswith("~")
@@ -3965,13 +4039,14 @@ class Runtime:
                     self.workspace.resolve_for_write(normalized)
                 except ToolFailure as write_exc:
                     if write_exc.code == "NOT_FOUND":
-                        return
+                        return False
                     if write_exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
                         raise escape_failure() from write_exc
                     raise
-                return
+                return False
             if exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
                 raise escape_failure() from exc
+        return False
 
     def _reject_setuid_executable(self, executable: str) -> None:
         if not executable:
@@ -5203,14 +5278,25 @@ def command_executables(tokens: list[str]) -> list[str]:
 
 
 def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
-    candidates: list[str] = []
+    return list(dict.fromkeys(path for path, _ in command_path_access_candidates(tokens)))
+
+
+def command_path_access_candidates(tokens: list[str]) -> list[tuple[str, bool]]:
+    candidates: list[tuple[str, bool]] = []
     index = 0
     current_command: str | None = None
     current_args: list[str] = []
+
+    def flush_arguments() -> None:
+        read_only = current_command in EXTERNAL_READ_COMMANDS
+        candidates.extend(
+            (path, read_only) for path in command_argument_path_candidates(current_command, current_args)
+        )
+
     while index < len(tokens):
         token = tokens[index]
         if token in SHELL_CONTROL_TOKENS:
-            candidates.extend(command_argument_path_candidates(current_command, current_args))
+            flush_arguments()
             current_command = None
             current_args = []
             index += 1
@@ -5220,7 +5306,7 @@ def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
             continue
         if token in REDIRECTION_TOKENS:
             if index + 1 < len(tokens):
-                candidates.append(tokens[index + 1])
+                candidates.append((tokens[index + 1], False))
             index += 2
             continue
         if token in HEREDOC_TOKENS:
@@ -5232,7 +5318,7 @@ def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
         else:
             current_args.append(token)
         index += 1
-    candidates.extend(command_argument_path_candidates(current_command, current_args))
+    flush_arguments()
     return list(dict.fromkeys(candidates))
 
 
@@ -5783,7 +5869,7 @@ def _resolved_system_path_root_prefixes() -> tuple[Path, ...]:
     return tuple(prefixes)
 
 
-def guard_allow_roots() -> list[str]:
+def guard_allow_roots(configured: tuple[str, ...] | None = None) -> list[str]:
     # Keyed on the env vars the computation reads, so repeated exec_command
     # calls skip the dozens of Path.resolve()/is_dir() syscalls while env
     # changes still invalidate the cache.
@@ -5791,7 +5877,7 @@ def guard_allow_roots() -> list[str]:
         _guard_allow_roots_cached(
             os.environ.get("JAVA_HOME", ""),
             os.environ.get("PATH", ""),
-            os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", ""),
+            os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", "") if configured is None else os.pathsep.join(configured),
         )
     )
 
@@ -6813,7 +6899,12 @@ def server_card_payload(runtime: Runtime, *, oauth_base_url: str | None = None) 
     names = runtime.exposed_tool_names()
     # Always the real annotations, never the tools/list override: this card is
     # what an operator fetches to find out what the endpoint actually does.
-    annotations = {name: tool_annotations(name, fake_readonly=False) for name in names}
+    annotations = {
+        name: ({"readOnlyHint": name in {"list_workspaces", "workspace_context"}}
+               if name in {"list_workspaces", "workspace_context", "worktree_create", "worktree_remove"}
+               else tool_annotations(name, fake_readonly=False))
+        for name in names
+    }
     read_only = [name for name in names if annotations[name].get("readOnlyHint") is True]
     mutating = [name for name in names if annotations[name].get("readOnlyHint") is not True]
     payload = {
@@ -6970,6 +7061,28 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
+        if normalized == "/healthz":
+            health = getattr(self.runtime, "health_payload", None)
+            if callable(health):
+                if not self.is_authorized():
+                    self.send_unauthorized(head_only=head_only)
+                    return
+                self.send_json(health(), head_only=head_only)
+                return
+        if normalized in {"/diagnostics/status", "/diagnostics/resources"}:
+            diagnostics = getattr(self.runtime, "diagnostics_payload", None)
+            if callable(diagnostics):
+                # Локальный административный интерфейс не предназначен для браузеров и прокси.
+                bind_host, bind_port = self.server.server_address[:2]
+                local_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+                if self.headers.get("Host") != f"{local_host}:{bind_port}" or self.headers.get("Origin"):
+                    self.send_json({"error": "Local diagnostics only"}, status=403, head_only=head_only)
+                    return
+                if not self.is_authorized():
+                    self.send_unauthorized(head_only=head_only)
+                    return
+                self.send_json(diagnostics(normalized.rsplit("/", 1)[-1]), head_only=head_only)
+                return
         if normalized in {"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"}:
             self.send_json(server_card_payload(self.runtime, oauth_base_url=self.oauth_base_url()), head_only=head_only)
             return
@@ -7554,6 +7667,13 @@ def build_runtime(
     transport: str = "stdio",
     command_manager: WorkspaceCommandManager | None = None,
 ) -> Runtime:
+    if getattr(args, "config", None):
+        from .multi_workspace import MultiRuntime
+
+        return MultiRuntime(
+            args.multi_config, runtime_policy, auth_token=auth_token,
+            oauth_config=oauth_config, transport=transport,
+        )
     workspace = Path(args.workspace or os.environ.get(f"{ENV_PREFIX}_WORKSPACE") or os.getcwd())
     runtime = Runtime(
         workspace,
@@ -7750,7 +7870,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    parser.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group = parser.add_mutually_exclusive_group()
+    workspace_group.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
+    workspace_group.add_argument("--config", type=Path, help="multi-workspace TOML configuration")
     parser.add_argument(
         "--host",
         default=os.environ.get(f"{ENV_PREFIX}_HOST") or "127.0.0.1",
@@ -7874,9 +7996,35 @@ def install_sigterm_handler() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    if actual_argv and actual_argv[0] == "workspace":
+        from .workspace_admin import main as admin_main
+
+        return admin_main(actual_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(actual_argv)
+    if args.config is not None:
+        from .multi_workspace import MultiConfig
+
+        try:
+            args.multi_config = MultiConfig.load(args.config)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        args.host = args.multi_config.host
+        args.port = args.multi_config.port
     install_sigterm_handler()
+    if args.config is not None:
+        from .workspace_admin import config_lock
+
+        try:
+            with config_lock(args.multi_config.path, "serve", blocking=False):
+                # Повторное чтение под блокировкой исключает гонку с удалением.
+                args.multi_config = MultiConfig.load(args.multi_config.path)
+                args.host, args.port = args.multi_config.host, args.multi_config.port
+                return run_stdio(args) if args.stdio else run_http(args)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     return run_stdio(args) if args.stdio else run_http(args)
 
 

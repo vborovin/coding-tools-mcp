@@ -1,0 +1,56 @@
+# Скопируйте в ~/.config/coding-tools-mcp/presets.toml и настройте пути кешей.
+# {root} - канонический корень проекта, {name} - имя workspace, {home} - домашний каталог.
+# Настройки пресета копируются в новую запись, не меняя существующие workspace.
+
+[presets.basic]
+permission_mode = "safe"
+
+[presets.linux]
+permission_mode = "safe"
+exec_allow_roots = ["/proc", "/sys/devices/system", "/sys/fs/cgroup"]
+
+[presets.rust]
+permission_mode = "safe"
+exec_allow_roots = [
+    "/proc", "/sys/devices/system", "/sys/fs/cgroup",
+    "{home}/.rustup", "{home}/.cargo/bin",
+]
+exec_write_roots = ["{home}/.cache/coding-tools-mcp/cargo"]
+worktree_pool = "{root}-worktrees"
+managed_worktree_git_write = true
+worktree_target_policy = "shared"
+
+[presets.rust.shell_env_set]
+CARGO_HOME = "{home}/.cache/coding-tools-mcp/cargo"
+RUSTUP_HOME = "{home}/.rustup"
+CARGO_TARGET_DIR = "{root}/target"
+PATH = "{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+
+[presets.dotnet]
+permission_mode = "safe"
+exec_allow_roots = ["/proc", "/sys/devices/system", "/sys/fs/cgroup"]
+exec_write_roots = [
+    "/tmp/.dotnet/shm",
+    "{home}/.cache/coding-tools-mcp/nuget",
+    "{home}/.cache/coding-tools-mcp/nuget-scratch",
+]
+worktree_pool = "{root}-worktrees"
+managed_worktree_git_write = true
+
+[presets.dotnet.shell_env_set]
+NUGET_PACKAGES = "{home}/.cache/coding-tools-mcp/nuget"
+NUGET_SCRATCH = "{home}/.cache/coding-tools-mcp/nuget-scratch"
+
+[presets.go]
+permission_mode = "safe"
+exec_allow_roots = ["/proc", "/sys/devices/system", "/sys/fs/cgroup"]
+exec_write_roots = [
+    "{home}/.cache/coding-tools-mcp/go/mod",
+    "{home}/.cache/coding-tools-mcp/go/build",
+]
+worktree_pool = "{root}-worktrees"
+managed_worktree_git_write = true
+
+[presets.go.shell_env_set]
+GOMODCACHE = "{home}/.cache/coding-tools-mcp/go/mod"
+GOCACHE = "{home}/.cache/coding-tools-mcp/go/build"

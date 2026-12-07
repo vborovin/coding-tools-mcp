@@ -7,6 +7,7 @@ The documentation keeps stable file paths for existing links, while this index p
 - [Quickstart](quickstart.md)
 - [MCP client configuration](mcp-client-config.md)
 - [Remote MCP](remote-mcp.md)
+- [Native multi-workspace and managed worktrees](native-multi-workspace.md)
 - [Docker](docker.md)
 - [Troubleshooting](troubleshooting.md)
 

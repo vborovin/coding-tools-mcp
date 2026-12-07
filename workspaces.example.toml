@@ -1,0 +1,44 @@
+# Хранить рабочий TOML вне всех зарегистрированных репозиториев.
+[server]
+host = "127.0.0.1"
+port = 8777
+default_workspace = "main"
+hot_reload = true
+lazy_init = true
+
+[defaults]
+permission_mode = "safe"
+shell_env_inherit = "core"
+
+[workspaces.main]
+root = "/path/to/main"
+description = "Основной репозиторий"
+
+[workspaces.other]
+root = "/path/to/other"
+description = "Другой репозиторий"
+# exec_write_roots = ["/path/to/build-cache"]
+
+# Индивидуальные дополнительные каталоги чтения:
+# exec_allow_roots = ["/path/to/toolchain"]
+# Только для явных каталогов сборки внутри другого workspace:
+# allow_cross_workspace_write = true
+
+# Для автономного создания worktree через MCP оператор заранее создает отдельный каталог:
+# worktree_pool = "/path/to/other-worktrees"
+# managed_worktree_git_write = true
+# Cargo: isolated (по умолчанию), shared или inherit.
+# worktree_target_policy = "shared"
+# [workspaces.other.shell_env_set]
+# CARGO_TARGET_DIR = "/path/to/other/target"
+
+# Необязательные именованные ресурсы для тяжелых команд:
+# [resources.heavy]
+# limit = 1
+# [resources.project_build]
+# limit = 1
+# [workspaces.main.resource_rules]
+# heavy = ['\bcargo\b']
+# project_build = ['\bcargo\b']
+# [workspaces.other.resource_rules]
+# heavy = ['(?i)UnrealBuildTool|Build\.sh|RunUAT\.sh']
