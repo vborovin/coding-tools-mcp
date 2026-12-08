@@ -37,13 +37,20 @@ NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
 # Даем клиенту получить финальный результат асинхронной команды до смены Runtime.
 RELOAD_OUTPUT_GRACE_SECONDS = 30
+EXTRA_FIELDS = {
+    "exec_allow_roots": "exec_allow_roots_extra",
+    "exec_write_roots": "exec_write_roots_extra",
+    "shell_env_include_only": "shell_env_include_only_extra",
+    "shell_env_exclude": "shell_env_exclude_extra",
+    "shell_env_set": "shell_env_set_extra",
+}
 CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
     "worktree_pool", "managed_worktree_git_write", "managed_worktree",
     "worktree_target_policy", "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
     "shell_env_exclude", "shell_env_set", "resource_rules",
-})
+}) | frozenset(EXTRA_FIELDS.values())
 TOOLS = (
     "server_info", "check_exec_environment", "read_file", "list_dir", "list_files",
     "search_text", "apply_patch", "apply_changes", "exec_command", "write_stdin",
@@ -62,6 +69,28 @@ def _strings(value: Any, label: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
         raise ValueError(f"{label}: ожидается массив непустых строк")
     return tuple(value)
+
+
+def effective_workspace_fields(defaults: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    """Обычные поля заменяют defaults, extra явно дополняют их."""
+    fields = {**defaults, **local}
+    for key, extra in EXTRA_FIELDS.items():
+        if extra not in local:
+            continue
+        if key in local:
+            raise ValueError(f"Нельзя одновременно задавать {key} и {extra}")
+        addition = fields.pop(extra)
+        if key == "shell_env_set":
+            base = defaults.get(key, {})
+            if not all(isinstance(item, dict) and all(isinstance(v, str) for v in item.values())
+                       for item in (base, addition)):
+                raise ValueError(f"Некорректная таблица {extra}")
+            fields[key] = {**base, **addition}
+        else:
+            base = _strings(defaults.get(key, []), key)
+            more = _strings(addition, extra)
+            fields[key] = list(dict.fromkeys((*base, *more)))
+    return fields
 
 
 def _absolute(value: Any) -> Path:
@@ -157,7 +186,7 @@ class MultiConfig:
         defaults = _table(doc.get("defaults", {}), CONFIG_FIELDS - {
             "root", "description", "worktree_parent", "git_shared_write",
             "worktree_pool", "managed_worktree_git_write", "managed_worktree",
-        }, "defaults")
+        } - frozenset(EXTRA_FIELDS.values()), "defaults")
         raw = doc.get("workspaces")
         if not isinstance(raw, dict) or not raw:
             raise ValueError("Нужен хотя бы один workspace")
@@ -165,7 +194,7 @@ class MultiConfig:
         for name, value in raw.items():
             if not NAME.fullmatch(name):
                 raise ValueError(f"Недопустимое имя workspace: {name}")
-            fields = {**defaults, **_table(value, CONFIG_FIELDS, name)}
+            fields = effective_workspace_fields(defaults, _table(value, CONFIG_FIELDS, name))
             root = _absolute(fields.get("root"))
             description = fields.get("description", "")
             mode = fields.get("permission_mode", "safe")
@@ -199,6 +228,10 @@ class MultiConfig:
             read_roots = tuple(str(_absolute(item)) for item in _strings(
                 fields.get("exec_allow_roots", []), "exec_allow_roots"
             ))
+            if "exec_write_roots_extra" in value:
+                roots = tuple(dict.fromkeys(roots))
+            if "exec_allow_roots_extra" in value:
+                read_roots = tuple(dict.fromkeys(read_roots))
             cross = fields.get("allow_cross_workspace_write", False)
             parent = fields.get("worktree_parent")
             shared = fields.get("git_shared_write", False)

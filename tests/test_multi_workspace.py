@@ -48,6 +48,66 @@ class MultiWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.runtime.call_tool("read_file", {"path": "sample.txt"})["structuredContent"]["content"].strip(), "a")
         self.assertIsNot(self.runtime._runtimes["a"].command_manager, self.runtime._runtimes["b"].command_manager)
 
+    def test_explicit_extra_and_legacy_override(self) -> None:
+        self.config.write_text(
+            f'[defaults]\nexec_allow_roots = ["/proc"]\nexec_write_roots = ["{self.root / "cache"}"]\n'
+            'shell_env_include_only = ["ONE"]\nshell_env_exclude = ["SECRET"]\n'
+            '[defaults.shell_env_set]\nCOMMON = "yes"\nOVERRIDE = "default"\n'
+            f'[workspaces.a]\nroot = "{self.root / "a"}"\n'
+            'exec_allow_roots_extra = ["/proc", "/sys"]\n'
+            f'exec_write_roots_extra = ["{self.root / "other-cache"}"]\n'
+            'shell_env_include_only_extra = ["ONE", "TWO"]\nshell_env_exclude_extra = ["TOKEN"]\n'
+            '[workspaces.a.shell_env_set_extra]\nOVERRIDE = "local"\nLOCAL = "yes"\n'
+            f'[workspaces.b]\nroot = "{self.root / "b"}"\n'
+            'exec_allow_roots = []\nexec_write_roots = []\n'
+            'shell_env_include_only = []\nshell_env_exclude = []\n'
+            '[workspaces.b.shell_env_set]\nLOCAL = "only"\n', encoding="utf-8",
+        )
+        config = MultiConfig.load(self.config)
+        a, b = config.workspaces["a"], config.workspaces["b"]
+        self.assertEqual(a.exec_allow_roots, ("/proc", "/sys"))
+        self.assertEqual(a.exec_write_roots, (str(self.root / "cache"), str(self.root / "other-cache")))
+        self.assertEqual(a.shell.include_only, ("ONE", "TWO"))
+        self.assertEqual(a.shell.exclude, ("SECRET", "TOKEN"))
+        self.assertEqual(a.shell.set, {"COMMON": "yes", "OVERRIDE": "local", "LOCAL": "yes"})
+        self.assertEqual(b.exec_allow_roots, ())
+        self.assertEqual(b.exec_write_roots, ())
+        self.assertEqual(b.shell.include_only, ())
+        self.assertEqual(b.shell.exclude, ())
+        self.assertEqual(b.shell.set, {"LOCAL": "only"})
+
+    def test_extra_rejects_conflicting_or_unsafe_policy(self) -> None:
+        original = self.config.read_text()
+        for suffix in (
+            'exec_allow_roots = []\nexec_allow_roots_extra = ["/proc"]\n',
+            'exec_allow_roots_extra = "bad"\n',
+            'exec_write_roots_extra = ["/"]\n',
+            f'exec_write_roots_extra = ["{self.root / "a"}"]\n',
+            '[workspaces.b.shell_env_set_extra]\nKEY = 42\n',
+            '[defaults]\nexec_allow_roots_extra = ["/proc"]\n',
+        ):
+            with self.subTest(suffix=suffix):
+                self.config.write_text(original + suffix)
+                with self.assertRaises(ValueError):
+                    MultiConfig.load(self.config)
+
+    @unittest.skipUnless(landlock_abi_version() >= 3, "Нужен Landlock ABI >= 3")
+    def test_extra_hot_reload_applies_and_revokes_read_permission(self) -> None:
+        external = self.root / "external"
+        external.mkdir()
+        source = external / "sample.txt"
+        source.write_text("external", encoding="utf-8")
+        body = (f'[defaults]\nexec_allow_roots = ["{external}"]\n'
+                f'[workspaces.a]\nroot = "{self.root / "a"}"\nexec_allow_roots_extra = []\n'
+                f'[workspaces.b]\nroot = "{self.root / "b"}"\nexec_allow_roots = []\n')
+        self.config.write_text(body)
+        args = {"workspace": "a", "cmd": f'cat "{source}"', "yield_time_ms": 1000}
+        result = self.runtime.call_tool("exec_command", args)["structuredContent"]
+        self.assertEqual(result["stdout"], "external")
+        self.assertTrue(self.runtime.call_tool("exec_command", {**args, "workspace": "b"})["isError"])
+        self.config.write_text(body.replace(f'["{external}"]', "[]"))
+        self.assertTrue(self.runtime.call_tool("exec_command", args)["isError"])
+
     def test_multi_protocol_catalog_and_card(self) -> None:
         init = dispatch_rpc(self.runtime, {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",

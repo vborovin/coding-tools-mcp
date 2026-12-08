@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .multi_workspace import (
-    CONFIG_FIELDS, MultiConfig, NAME, WorkspaceSpec, linked_git_dir, shared_cargo_target,
+    CONFIG_FIELDS, EXTRA_FIELDS, MultiConfig, NAME, WorkspaceSpec,
+    effective_workspace_fields, linked_git_dir, shared_cargo_target,
 )
 
 
@@ -280,15 +281,31 @@ def _worktree_settings(
         if not target.is_dir():
             raise ValueError(f"Сначала создайте общий CARGO_TARGET_DIR: {target}")
         env_set["CARGO_TARGET_DIR"] = str(target)
-        inherited["shell_env_set"] = env_set
-        inherited["exec_write_roots"] = list(dict.fromkeys((*parent.exec_write_roots, str(target))))
+        if "shell_env_set_extra" in inherited:
+            inherited["shell_env_set_extra"] = {
+                **inherited["shell_env_set_extra"], "CARGO_TARGET_DIR": str(target),
+            }
+        else:
+            inherited["shell_env_set"] = env_set
+        if "exec_write_roots_extra" in inherited:
+            inherited["exec_write_roots_extra"] = list(dict.fromkeys(
+                (*inherited["exec_write_roots_extra"], str(target))
+            ))
+        else:
+            inherited["exec_write_roots"] = list(dict.fromkeys((*parent.exec_write_roots, str(target))))
     elif parent.worktree_target_policy == "isolated" and "CARGO_TARGET_DIR" in env_set:
         env_set["CARGO_TARGET_DIR"] = str(root / "target")
-        inherited["shell_env_set"] = env_set
+        if "shell_env_set_extra" in inherited:
+            inherited["shell_env_set_extra"] = {
+                **inherited["shell_env_set_extra"], "CARGO_TARGET_DIR": str(root / "target"),
+            }
+        else:
+            inherited["shell_env_set"] = env_set
     return inherited
 
 
 def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argparse.Namespace) -> None:
+    effective = effective_workspace_fields(defaults, fields)
     if args.allow_network is not None:
         fields["allow_network"] = args.allow_network
     if args.resource_rule or args.remove_resource_rule:
@@ -307,18 +324,27 @@ def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argpa
     ):
         if not additions and not removals:
             continue
-        current = [str(Path(item).expanduser().resolve()) for item in fields.get(key, defaults.get(key, []))]
+        current = [str(Path(item).expanduser().resolve()) for item in effective.get(key, [])]
         def canonical(path: str) -> str:
             entry = Path(path).expanduser()
             if not entry.is_absolute():
                 raise ValueError(f"Ожидается абсолютный путь: {path}")
             return str(entry.resolve())
         excluded = {canonical(item) for item in removals}
-        fields[key] = list(dict.fromkeys(
-            [item for item in current if item not in excluded] + [canonical(item) for item in additions]
-        ))
+        added = [canonical(item) for item in additions]
+        extra = EXTRA_FIELDS[key]
+        inherited = {canonical(item) for item in defaults.get(key, [])} if extra in fields else set()
+        if extra in fields and not excluded.intersection(inherited):
+            fields[extra] = list(dict.fromkeys(
+                [canonical(item) for item in fields[extra] if canonical(item) not in excluded] + added
+            ))
+        else:
+            fields.pop(extra, None)
+            fields[key] = list(dict.fromkeys([item for item in current if item not in excluded] + added))
     if args.set_env or args.unset_env:
-        env = dict(fields.get("shell_env_set", defaults.get("shell_env_set", {})))
+        extra = "shell_env_set_extra"
+        keep_extra = extra in fields and not set(args.unset_env).intersection(defaults.get("shell_env_set", {}))
+        env = dict(fields[extra] if keep_extra else effective.get("shell_env_set", {}))
         for key in args.unset_env:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 raise ValueError(f"Некорректное имя переменной: {key}")
@@ -328,7 +354,11 @@ def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argpa
             if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 raise ValueError("Ожидается --set-env KEY=VALUE")
             env[key] = value
-        fields["shell_env_set"] = env
+        if keep_extra:
+            fields[extra] = env
+        else:
+            fields.pop(extra, None)
+            fields["shell_env_set"] = env
 
 
 def _edit(path: Path, args: argparse.Namespace) -> None:
@@ -360,9 +390,16 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
                 presets = _load_presets(_preset_path(path, args))
                 if args.preset not in presets:
                     raise ValueError(f"Неизвестный пресет: {args.preset}")
-                fields.update(_expand_preset(presets[args.preset], {
+                preset = _expand_preset(presets[args.preset], {
                     "root": str(root), "name": args.name, "home": str(Path.home()),
-                }))
+                })
+                effective_workspace_fields(document.get("defaults", {}), preset)
+                for key, extra in EXTRA_FIELDS.items():
+                    if key in preset:
+                        fields.pop(extra, None)
+                    if extra in preset:
+                        fields.pop(key, None)
+                fields.update(preset)
             fields["root"] = str(root)
             if args.description is not None:
                 fields["description"] = args.description
@@ -380,7 +417,7 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
                                      + ", ".join(map(str, missing)))
                 if args.dry_run:
                     print("# Эффективная запись с учетом defaults")
-                    effective = {**document.get("defaults", {}), **fields}
+                    effective = effective_workspace_fields(document.get("defaults", {}), fields)
                     print(_toml({"workspaces": {args.name: effective}}).rstrip())
                     for directory in missing:
                         print(f"# Будет создан каталог: {directory}")
