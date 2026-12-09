@@ -18,11 +18,11 @@ from typing import Any, Iterator
 
 from .multi_workspace import (
     CONFIG_FIELDS, EXTRA_FIELDS, MultiConfig, NAME, WorkspaceSpec,
-    effective_workspace_fields, linked_git_dir, shared_cargo_target,
+    effective_workspace_fields, linked_git_dir, shared_cargo_target, workspace_group,
 )
 
 
-PRESET_FIELDS = CONFIG_FIELDS - {"root", "worktree_parent", "git_shared_write", "managed_worktree"}
+PRESET_FIELDS = CONFIG_FIELDS - {"root", "group", "worktree_parent", "git_shared_write", "managed_worktree"}
 PRESET_TOKEN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -111,10 +111,15 @@ def _gib(value: Any) -> str:
 def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
     from .workspace_diagnostics import doctor_workspace
 
+    group = getattr(args, "group", None)
+    if group is not None and group not in config.groups:
+        raise ValueError(f"Неизвестная группа: {group}")
     if args.action == "doctor":
         names = [args.name] if args.name else list(config.workspaces)
         if any(name not in config.workspaces for name in names):
             raise ValueError("Неизвестный workspace")
+        if group is not None:
+            names = [name for name in names if config.workspaces[name].group == group]
         try:
             live = _live_diagnostics(config, "status")
             active = {item["name"]: item for item in live["workspaces"]}
@@ -123,6 +128,9 @@ def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
             active = {}
         reports = [doctor_workspace(config.workspaces[name], config=config, name=name) for name in names]
         for report in reports:
+            spec = config.workspaces[report["workspace"]]
+            if spec.group:
+                report["group"] = spec.group
             item = active.get(report["workspace"])
             report["checks"].append({
                 "check": "active_policy", "status": "ok" if item and item["policy_current"] else "warning",
@@ -139,6 +147,13 @@ def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
                     print(f"  {item['status'].upper()} {item['check']} {item.get('detail', '')}".rstrip())
         return 0 if payload["ok"] else 2
     payload = _live_diagnostics(config, args.action)
+    if args.action == "status" and group is not None:
+        if "groups" not in payload:
+            raise ValueError("Активный сервер не поддерживает группы; требуется обновление MCP")
+        payload["workspaces"] = [item for item in payload["workspaces"] if item.get("group") == group]
+        payload["active_commands"] = sum(item["active_commands"] for item in payload["workspaces"])
+        payload["group"] = group
+        # Ресурсы имеют глобальные лимиты, поэтому их владельцев не фильтруем.
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -151,6 +166,8 @@ def _diagnostics(config: MultiConfig, args: argparse.Namespace) -> int:
             policy = "актуальна" if item["policy_current"] else "не подтверждена"
             print(f"{item['name']}\t{state}\tкоманд: {item['active_commands']}\t"
                   f"вызовов: {item['active_calls']}\tполитика: {policy}")
+            if item.get("group"):
+                print(f"  группа: {item['group']}")
         if payload.get("configuration_pending"):
             print("Конфигурация ожидает применения или содержит ошибку")
     else:
@@ -274,37 +291,38 @@ def _worktree_settings(
     inherited = {key: value for key, value in raw.items()
                  if key not in {"root", "description", "worktree_parent", "git_shared_write",
                                 "worktree_pool", "managed_worktree_git_write", "managed_worktree",
-                                "worktree_target_policy", "resource_rules"}}
+                                "worktree_target_policy", "resource_rules", "group"}}
     env_set = dict(parent.shell.set)
     if parent.worktree_target_policy == "shared":
         target = shared_cargo_target(parent)
         if not target.is_dir():
             raise ValueError(f"Сначала создайте общий CARGO_TARGET_DIR: {target}")
         env_set["CARGO_TARGET_DIR"] = str(target)
-        if "shell_env_set_extra" in inherited:
+        if "shell_env_set_extra" in inherited or (parent.group and "shell_env_set" not in inherited):
             inherited["shell_env_set_extra"] = {
-                **inherited["shell_env_set_extra"], "CARGO_TARGET_DIR": str(target),
+                **inherited.get("shell_env_set_extra", {}), "CARGO_TARGET_DIR": str(target),
             }
         else:
             inherited["shell_env_set"] = env_set
-        if "exec_write_roots_extra" in inherited:
+        if "exec_write_roots_extra" in inherited or (parent.group and "exec_write_roots" not in inherited):
             inherited["exec_write_roots_extra"] = list(dict.fromkeys(
-                (*inherited["exec_write_roots_extra"], str(target))
+                (*inherited.get("exec_write_roots_extra", []), str(target))
             ))
         else:
             inherited["exec_write_roots"] = list(dict.fromkeys((*parent.exec_write_roots, str(target))))
     elif parent.worktree_target_policy == "isolated" and "CARGO_TARGET_DIR" in env_set:
         env_set["CARGO_TARGET_DIR"] = str(root / "target")
-        if "shell_env_set_extra" in inherited:
+        if "shell_env_set_extra" in inherited or (parent.group and "shell_env_set" not in inherited):
             inherited["shell_env_set_extra"] = {
-                **inherited["shell_env_set_extra"], "CARGO_TARGET_DIR": str(root / "target"),
+                **inherited.get("shell_env_set_extra", {}), "CARGO_TARGET_DIR": str(root / "target"),
             }
         else:
             inherited["shell_env_set"] = env_set
     return inherited
 
 
-def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argparse.Namespace) -> None:
+def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argparse.Namespace,
+                   *, prefer_extra: bool = False) -> None:
     effective = effective_workspace_fields(defaults, fields)
     if args.allow_network is not None:
         fields["allow_network"] = args.allow_network
@@ -333,6 +351,10 @@ def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argpa
         excluded = {canonical(item) for item in removals}
         added = [canonical(item) for item in additions]
         extra = EXTRA_FIELDS[key]
+        if prefer_extra and key not in fields:
+            if excluded.intersection(canonical(item) for item in defaults.get(key, [])):
+                raise ValueError(f"Для удаления наследуемого {key} задайте явное переопределение в TOML")
+            fields.setdefault(extra, [])
         inherited = {canonical(item) for item in defaults.get(key, [])} if extra in fields else set()
         if extra in fields and not excluded.intersection(inherited):
             fields[extra] = list(dict.fromkeys(
@@ -343,6 +365,10 @@ def _update_fields(fields: dict[str, Any], defaults: dict[str, Any], args: argpa
             fields[key] = list(dict.fromkeys([item for item in current if item not in excluded] + added))
     if args.set_env or args.unset_env:
         extra = "shell_env_set_extra"
+        if prefer_extra and "shell_env_set" not in fields:
+            if set(args.unset_env).intersection(defaults.get("shell_env_set", {})):
+                raise ValueError("Для удаления наследуемой переменной задайте явный shell_env_set в TOML")
+            fields.setdefault(extra, {})
         keep_extra = extra in fields and not set(args.unset_env).intersection(defaults.get("shell_env_set", {}))
         env = dict(fields[extra] if keep_extra else effective.get("shell_env_set", {}))
         for key in args.unset_env:
@@ -367,7 +393,29 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
         with path.open("rb") as stream:
             document = tomllib.load(stream)
         entries = document["workspaces"]
-        if args.action == "resource-limit":
+        if args.action in {"group-add", "group-update", "group-remove"}:
+            groups = document.setdefault("groups", {})
+            if args.action == "group-add":
+                _new_name(args.name, groups)
+                groups[args.name] = {}
+            elif args.name not in groups:
+                raise ValueError(f"Неизвестная группа: {args.name}")
+            if args.action == "group-remove":
+                if any(spec.group == args.name for spec in config.workspaces.values()):
+                    raise ValueError("Нельзя удалить используемую группу")
+                del groups[args.name]
+            else:
+                policy = groups[args.name]
+                if args.permission_mode:
+                    policy["permission_mode"] = args.permission_mode
+                _update_fields(policy, document.get("defaults", {}), args, prefer_extra=True)
+            with _staged(path, document) as staged:
+                if args.dry_run:
+                    print(_toml({"groups": {args.name: groups[args.name]}}).rstrip()
+                          if args.name in groups else f"# Удаление группы {args.name}")
+                    return
+                os.replace(staged, path)
+        elif args.action == "resource-limit":
             document.setdefault("resources", {})[args.name] = {"limit": args.limit}
             with _staged(path, document) as staged:
                 if args.dry_run:
@@ -406,9 +454,20 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
             else:
                 fields.setdefault("description", "")
             entries[args.name] = fields
+            if args.group is not None or args.no_group:
+                if fields.get("worktree_parent"):
+                    raise ValueError("Worktree наследует группу родителя")
+                if args.no_group:
+                    fields.pop("group", None)
+                else:
+                    fields["group"] = args.group
+            groups = document.get("groups", {})
+            group = workspace_group(entries, groups, args.name)
+            defaults = document.get("defaults", {})
+            base = effective_workspace_fields(defaults, groups[group]) if group else defaults
             if args.permission_mode:
                 entries[args.name]["permission_mode"] = args.permission_mode
-            _update_fields(fields, document.get("defaults", {}), args)
+            _update_fields(fields, base, args, prefer_extra=group is not None)
             with _staged(path, document) as staged:
                 spec = MultiConfig.load(staged, target_path=path).workspaces[args.name]
                 missing = _prepare_directories(spec)
@@ -416,8 +475,8 @@ def _edit(path: Path, args: argparse.Namespace) -> None:
                     raise ValueError("Сначала создайте каталоги или укажите --prepare: "
                                      + ", ".join(map(str, missing)))
                 if args.dry_run:
-                    print("# Эффективная запись с учетом defaults")
-                    effective = effective_workspace_fields(document.get("defaults", {}), fields)
+                    print("# Эффективная запись с учетом defaults и группы")
+                    effective = effective_workspace_fields(base, fields)
                     print(_toml({"workspaces": {args.name: effective}}).rstrip())
                     for directory in missing:
                         print(f"# Будет создан каталог: {directory}")
@@ -480,7 +539,15 @@ def main(argv: list[str] | None = None) -> int:
     default = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "coding-tools-mcp/workspaces.toml"
     parser.add_argument("--config", type=Path, default=default)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("list")
+    listing = sub.add_parser("list")
+    listing.add_argument("--group")
+    sub.add_parser("groups")
+    group_add = sub.add_parser("group-add")
+    group_update = sub.add_parser("group-update")
+    group_remove = sub.add_parser("group-remove")
+    for action in (group_add, group_update, group_remove):
+        action.add_argument("name")
+    group_remove.add_argument("--dry-run", action="store_true")
     sub.add_parser("validate")
     resource_limit = sub.add_parser("resource-limit")
     resource_limit.add_argument("name")
@@ -495,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
     for action_name in ("status", "doctor", "resources"):
         diagnostic = sub.add_parser(action_name)
         diagnostic.add_argument("--json", action="store_true")
+        if action_name in ("status", "doctor"):
+            diagnostic.add_argument("--group")
         if action_name == "doctor":
             diagnostic.add_argument("name", nargs="?")
     presets = sub.add_parser("presets")
@@ -505,10 +574,15 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("root", nargs="?", default=".")
     update.add_argument("name")
     for action in (add, update):
+        membership = action.add_mutually_exclusive_group()
+        membership.add_argument("--group")
+        membership.add_argument("--no-group", action="store_true")
         action.add_argument("--description")
-        action.add_argument("--permission-mode", choices=("safe", "trusted"))
         action.add_argument("--preset")
         action.add_argument("--presets-file", type=Path)
+        action.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
+    for action in (add, update, group_add, group_update):
+        action.add_argument("--permission-mode", choices=("safe", "trusted"))
         action.add_argument("--allow-network", action=argparse.BooleanOptionalAction, default=None)
         action.add_argument("--add-read-root", action="append", default=[])
         action.add_argument("--remove-read-root", action="append", default=[])
@@ -518,7 +592,6 @@ def main(argv: list[str] | None = None) -> int:
         action.add_argument("--unset-env", action="append", default=[])
         action.add_argument("--resource-rule", action="append", default=[])
         action.add_argument("--remove-resource-rule", action="append", default=[])
-        action.add_argument("--prepare", action="store_true", help="Создать недостающие каталоги записи, worktree и общего target")
         action.add_argument("--dry-run", action="store_true", help="Проверить и показать запись без изменения конфигурации")
     remove = sub.add_parser("remove")
     remove.add_argument("name")
@@ -537,9 +610,18 @@ def main(argv: list[str] | None = None) -> int:
         path = args.config.expanduser().resolve(strict=True)
         config = MultiConfig.load(path)
         if args.action == "list":
+            if args.group is not None and args.group not in config.groups:
+                raise ValueError(f"Неизвестная группа: {args.group}")
             for name, spec in config.workspaces.items():
+                if args.group is not None and spec.group != args.group:
+                    continue
                 suffix = " (default)" if name == config.default else ""
-                print(f"{name}{suffix}\t{spec.root}\t{spec.description}")
+                print(f"{name}{suffix}\t{spec.root}\t{spec.description}"
+                      + (f"\tgroup={spec.group}" if spec.group else ""))
+        elif args.action == "groups":
+            for group in config.groups:
+                members = [name for name, spec in config.workspaces.items() if spec.group == group]
+                print(f"{group}\t{len(members)}\t" + ", ".join(members))
         elif args.action == "reconcile":
             from .workspace_reconcile import reconcile
 

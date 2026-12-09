@@ -10,13 +10,24 @@ lazy_init = true
 permission_mode = "safe"
 shell_env_inherit = "core"
 
+[groups.work]
+allow_network = true
+# exec_allow_roots_extra = ["/path/to/work/tool-config"]
+# [groups.work.shell_env_set_extra]
+# EXAMPLE_WORK = "yes"
+
+[groups.personal]
+allow_network = false
+
 [workspaces.main]
 root = "/path/to/main"
 description = "Основной репозиторий"
+# group = "work"
 
 [workspaces.other]
 root = "/path/to/other"
 description = "Другой репозиторий"
+# group = "personal"
 # exec_write_roots = ["/path/to/build-cache"]
 
 # Индивидуальные дополнительные каталоги чтения:
