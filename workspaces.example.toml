@@ -53,3 +53,19 @@ description = "Другой репозиторий"
 # project_build = ['\bcargo\b']
 # [workspaces.other.resource_rules]
 # heavy = ['(?i)UnrealBuildTool|Build\.sh|RunUAT\.sh']
+
+# Необязательный локальный MCP BB. До включения задайте корректный путь к токену
+# и явно разрешите только необходимые инструменты после mcp_list_tools.
+# [mcp_servers.bb]
+# url = "http://127.0.0.1:38886/api/v1/plugins/bb--mcp/http/mcp"
+# description = "BB"
+# enabled = true
+# timeout_seconds = 30
+# [mcp_servers.bb.auth]
+# type = "bearer_file"
+# path = "/home/user/.local/share/bb/local-access-token"
+# prefix = "bbl_"
+# [mcp_servers.bb.policy]
+# default = "deny"
+# read_allow = []
+# call_allow = []

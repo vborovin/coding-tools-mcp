@@ -32,6 +32,7 @@ from .server import (
 )
 from .tool_results import make_tool_result
 from .workspace_resources import ResourceCoordinator
+from .external_mcp import EXTERNAL_TOOLS, ExternalRegistry, external_tool_definitions, parse_external
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
@@ -246,6 +247,7 @@ class MultiConfig:
     workspaces: dict[str, WorkspaceSpec]
     resources: dict[str, int] = field(default_factory=dict)
     groups: tuple[str, ...] = ()
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, filename: Path, *, target_path: Path | None = None) -> MultiConfig:
@@ -253,7 +255,8 @@ class MultiConfig:
         path = target_path.resolve() if target_path is not None else source
         with source.open("rb") as stream:
             doc = tomllib.load(stream)
-        _table(doc, frozenset({"server", "defaults", "workspaces", "resources", "groups"}), "TOML")
+        _table(doc, frozenset({"server", "defaults", "workspaces", "resources", "groups", "mcp_servers"}), "TOML")
+        mcp_servers = parse_external(doc.get("mcp_servers", {}))
         resource_config = doc.get("resources", {})
         if not isinstance(resource_config, dict):
             raise ValueError("Некорректная таблица resources")
@@ -387,7 +390,7 @@ class MultiConfig:
                 for resource, patterns in spec.resource_rules.items():
                     inherited[resource] = tuple(dict.fromkeys((*inherited.get(resource, ()), *patterns)))
                 specs[name] = replace(spec, resource_rules=inherited)
-        return cls(path, host, port, default, hot, specs, resources, tuple(sorted(groups)))
+        return cls(path, host, port, default, hot, specs, resources, tuple(sorted(groups)), mcp_servers)
 
 
 def _git_path(root: Path, option: str) -> Path:
@@ -538,6 +541,7 @@ class MultiRuntime(Runtime):
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
         self._resources = ResourceCoordinator()
         self._resource_local = threading.local()
+        self._external = ExternalRegistry(config.mcp_servers)
 
     def _bind_resource_command(self, command: Any) -> None:
         # Вызывается в том же потоке, который запускает команду, после регистрации процесса.
@@ -586,6 +590,7 @@ class MultiRuntime(Runtime):
                 if runtime is not None:
                     runtime.close()
             self.config = candidate
+            self._external.update(candidate.mcp_servers)
             self._reload_error = None
         except (OSError, ValueError, RuntimeError) as exc:
             self._reload_error = str(exc)
@@ -752,6 +757,7 @@ class MultiRuntime(Runtime):
                 "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
             },
         ])
+        tools.extend(external_tool_definitions())
         return {"tools": tools}
 
     def _instructions(self) -> str:
@@ -784,6 +790,18 @@ class MultiRuntime(Runtime):
         context: RequestContext | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        if name in EXTERNAL_TOOLS:
+            with self._lock:
+                if self._closed:
+                    raise JsonRpcError(-32603, "MCP завершает работу")
+                self._refresh()
+                self._active_calls += 1
+            try:
+                return self._external.execute(name, args)
+            finally:
+                with self._idle:
+                    self._active_calls -= 1
+                    self._idle.notify_all()
         if name in {"worktree_create", "worktree_remove"}:
             return self._worktree_action(name, args)
         with self._lock:
@@ -952,4 +970,5 @@ class MultiRuntime(Runtime):
             self._runtimes.clear()
         for runtime in runtimes:
             runtime.close()
+        self._external.close()
         self.telemetry.finish()
