@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -166,6 +167,64 @@ class WorkspaceAdminTests(unittest.TestCase):
     def test_example_presets_are_loadable(self) -> None:
         example = Path(__file__).resolve().parents[1] / "presets.example.toml"
         self.assertEqual(self.cli("presets", "--presets-file", str(example)), 0)
+
+    def test_extra_cli_updates_and_preset_mode_switch(self) -> None:
+        self.config.write_text(
+            f'[defaults]\nexec_allow_roots = ["/proc"]\n[defaults.shell_env_set]\nCOMMON = "yes"\n'
+            f'[workspaces.main]\nroot = "{self.repo}"\nexec_allow_roots_extra = ["/sys"]\n'
+            '[workspaces.main.shell_env_set_extra]\nLOCAL = "one"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(self.cli("update", "main", "--add-read-root", str(self.root),
+                                  "--set-env", "LOCAL=two"), 0)
+        raw = tomllib.loads(self.config.read_text())["workspaces"]["main"]
+        self.assertIn("exec_allow_roots_extra", raw)
+        self.assertEqual(raw["shell_env_set_extra"], {"LOCAL": "two"})
+        self.assertEqual(MultiConfig.load(self.config).workspaces["main"].shell.set,
+                         {"COMMON": "yes", "LOCAL": "two"})
+        self.assertEqual(self.cli("update", "main", "--remove-read-root", "/proc",
+                                  "--unset-env", "COMMON"), 0)
+        raw = tomllib.loads(self.config.read_text())["workspaces"]["main"]
+        self.assertNotIn("exec_allow_roots_extra", raw)
+        self.assertNotIn("shell_env_set_extra", raw)
+        self.assertEqual(raw["exec_allow_roots"], ["/sys", str(self.root)])
+        self.assertEqual(raw["shell_env_set"], {"LOCAL": "two"})
+        preset = self.root / "presets.toml"
+        preset.write_text('[presets.extend]\nexec_allow_roots_extra = ["/sys"]\n'
+                          '[presets.extend.shell_env_set_extra]\nLOCAL = "preset"\n'
+                          '[presets.replace]\nexec_allow_roots = []\nshell_env_set = {}\n')
+        self.assertEqual(self.cli("update", "main", "--preset", "extend"), 0)
+        spec = MultiConfig.load(self.config).workspaces["main"]
+        self.assertEqual(spec.exec_allow_roots, ("/proc", "/sys"))
+        self.assertEqual(spec.shell.set, {"COMMON": "yes", "LOCAL": "preset"})
+        self.assertEqual(self.cli("update", "main", "--preset", "replace"), 0)
+        spec = MultiConfig.load(self.config).workspaces["main"]
+        self.assertEqual(spec.exec_allow_roots, ())
+        self.assertEqual(spec.shell.set, {})
+
+    def test_worktree_extra_keeps_defaults_and_shared_target(self) -> None:
+        target = self.repo / "target"
+        target.mkdir()
+        child = self.root / "task"
+        self.config.write_text(
+            f'[defaults]\nexec_allow_roots = ["/proc"]\nexec_write_roots = ["{self.root / "cache"}"]\n'
+            '[defaults.shell_env_set]\nCOMMON = "yes"\n'
+            f'[workspaces.main]\nroot = "{self.repo}"\nworktree_target_policy = "shared"\n'
+            f'exec_write_roots_extra = ["{self.root / "local-cache"}"]\nexec_allow_roots_extra = ["/sys"]\n'
+            f'[workspaces.main.shell_env_set_extra]\nCARGO_TARGET_DIR = "{target}"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(self.cli("worktree-add", "main", "task", str(child), "--branch", "feature/extra"), 0)
+        raw = tomllib.loads(self.config.read_text())["workspaces"]["task"]
+        self.assertIn("exec_write_roots_extra", raw)
+        self.assertNotIn("exec_write_roots", raw)
+        self.assertIn("shell_env_set_extra", raw)
+        spec = MultiConfig.load(self.config).workspaces["task"]
+        self.assertIn(str(target), spec.exec_write_roots)
+        self.assertEqual(spec.shell.set["CARGO_TARGET_DIR"], str(target))
+        self.assertEqual(spec.shell.set["COMMON"], "yes")
+        self.config.write_text(self.config.read_text().replace('COMMON" = "yes"', 'COMMON" = "updated"'))
+        self.assertEqual(MultiConfig.load(self.config).workspaces["task"].shell.set["COMMON"], "updated")
 
     def test_worktree_lifecycle_dirty_refused(self) -> None:
         worktree = self.root / "task"

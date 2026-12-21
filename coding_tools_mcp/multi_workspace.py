@@ -32,18 +32,30 @@ from .server import (
 )
 from .tool_results import make_tool_result
 from .workspace_resources import ResourceCoordinator
+from .external_mcp import EXTERNAL_TOOLS, ExternalRegistry, external_tool_definitions, parse_external
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "kill_command", "read_output"})
 # Даем клиенту получить финальный результат асинхронной команды до смены Runtime.
 RELOAD_OUTPUT_GRACE_SECONDS = 30
+EXTRA_FIELDS = {
+    "exec_allow_roots": "exec_allow_roots_extra",
+    "exec_write_roots": "exec_write_roots_extra",
+    "shell_env_include_only": "shell_env_include_only_extra",
+    "shell_env_exclude": "shell_env_exclude_extra",
+    "shell_env_set": "shell_env_set_extra",
+}
 CONFIG_FIELDS = frozenset({
     "description", "root", "permission_mode", "allow_network", "exec_write_roots",
     "exec_allow_roots", "allow_cross_workspace_write", "worktree_parent", "git_shared_write",
     "worktree_pool", "managed_worktree_git_write", "managed_worktree",
     "worktree_target_policy", "workspace_mutation", "write_paths", "shell_env_inherit", "shell_env_include_only",
-    "shell_env_exclude", "shell_env_set", "resource_rules",
-})
+    "shell_env_exclude", "shell_env_set", "resource_rules", "group",
+}) | frozenset(EXTRA_FIELDS.values())
+GROUP_FIELDS = CONFIG_FIELDS - {
+    "root", "description", "group", "worktree_parent", "git_shared_write",
+    "worktree_pool", "managed_worktree_git_write", "managed_worktree", "worktree_target_policy",
+}
 TOOLS = (
     "server_info", "check_exec_environment", "read_file", "list_dir", "list_files",
     "search_text", "apply_patch", "apply_changes", "exec_command", "write_stdin",
@@ -62,6 +74,28 @@ def _strings(value: Any, label: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
         raise ValueError(f"{label}: ожидается массив непустых строк")
     return tuple(value)
+
+
+def effective_workspace_fields(defaults: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    """Обычные поля заменяют defaults, extra явно дополняют их."""
+    fields = {**defaults, **local}
+    for key, extra in EXTRA_FIELDS.items():
+        if extra not in local:
+            continue
+        if key in local:
+            raise ValueError(f"Нельзя одновременно задавать {key} и {extra}")
+        addition = fields.pop(extra)
+        if key == "shell_env_set":
+            base = defaults.get(key, {})
+            if not all(isinstance(item, dict) and all(isinstance(v, str) for v in item.values())
+                       for item in (base, addition)):
+                raise ValueError(f"Некорректная таблица {extra}")
+            fields[key] = {**base, **addition}
+        else:
+            base = _strings(defaults.get(key, []), key)
+            more = _strings(addition, extra)
+            fields[key] = list(dict.fromkeys((*base, *more)))
+    return fields
 
 
 def _absolute(value: Any) -> Path:
@@ -95,6 +129,7 @@ class WorkspaceSpec:
     mutation: WorkspaceMutationPolicy
     shell: ShellEnvPolicy
     resource_rules: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    group: str | None = None
 
 
 def shared_cargo_target(spec: WorkspaceSpec) -> Path:
@@ -114,6 +149,94 @@ def shared_cargo_target(spec: WorkspaceSpec) -> Path:
     return target
 
 
+def _parse_workspace(name: str, fields: dict[str, Any], resources: dict[str, int], *,
+                     dedup_roots: frozenset[str] = frozenset(), group: str | None = None) -> WorkspaceSpec:
+    root = _absolute(fields.get("root"))
+    description = fields.get("description", "")
+    mode = fields.get("permission_mode", "safe")
+    network = fields.get("allow_network", False)
+    mutation = fields.get("workspace_mutation", "unrestricted")
+    inherit = fields.get("shell_env_inherit", "core")
+    if (
+        not isinstance(description, str) or mode not in ("safe", "trusted")
+        or type(network) is not bool or mutation not in ("unrestricted", "structured-only")
+        or inherit not in ("core", "all", "none")
+    ):
+        raise ValueError(f"Некорректная политика workspace: {name}")
+    env_set = fields.get("shell_env_set", {})
+    if not isinstance(env_set, dict) or not all(isinstance(v, str) for v in env_set.values()):
+        raise ValueError(f"Некорректный shell_env_set: {name}")
+    rules = _table(fields.get("resource_rules", {}), frozenset(resources), f"{name}.resource_rules")
+    parsed_rules = {}
+    for resource, patterns in rules.items():
+        values = _strings(patterns, f"{name}.resource_rules.{resource}")
+        if not values or len(values) > 32 or any(len(pattern) > 512 for pattern in values):
+            raise ValueError(f"Некорректные правила ресурса: {name}/{resource}")
+        try:
+            for pattern in values:
+                re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Некорректное выражение ресурса: {name}/{resource}") from exc
+        parsed_rules[resource] = values
+    roots = tuple(str(_absolute(item)) for item in _strings(
+        fields.get("exec_write_roots", []), "exec_write_roots"
+    ))
+    read_roots = tuple(str(_absolute(item)) for item in _strings(
+        fields.get("exec_allow_roots", []), "exec_allow_roots"
+    ))
+    if "exec_write_roots_extra" in dedup_roots:
+        roots = tuple(dict.fromkeys(roots))
+    if "exec_allow_roots_extra" in dedup_roots:
+        read_roots = tuple(dict.fromkeys(read_roots))
+    cross = fields.get("allow_cross_workspace_write", False)
+    parent = fields.get("worktree_parent")
+    shared = fields.get("git_shared_write", False)
+    pool = _absolute(fields["worktree_pool"]) if "worktree_pool" in fields else None
+    managed_write = fields.get("managed_worktree_git_write", False)
+    managed = fields.get("managed_worktree", False)
+    target_policy = fields.get("worktree_target_policy", "isolated")
+    if target_policy not in ("shared", "isolated", "inherit"):
+        raise ValueError(f"Некорректный worktree_target_policy: {name}")
+    if (type(managed_write) is not bool or type(managed) is not bool
+        or (pool is not None and parent is not None)
+        or (managed_write and (pool is None or mutation == "structured-only"))
+        or (managed and parent is None)):
+        raise ValueError(f"Некорректная политика managed worktree: {name}")
+    if (type(cross) is not bool or type(shared) is not bool
+        or (parent is not None and (not isinstance(parent, str) or not NAME.fullmatch(parent)))
+        or (shared and (parent is None or mutation == "structured-only"))):
+        raise ValueError(f"Некорректная политика worktree: {name}")
+    return WorkspaceSpec(
+        root, description, mode, network, roots, read_roots, cross, parent, shared,
+        pool, managed_write, managed, target_policy,
+        WorkspaceMutationPolicy(mutation, _strings(fields.get("write_paths", []), "write_paths")),
+        ShellEnvPolicy(
+            inherit,
+            _strings(fields.get("shell_env_include_only", []), "shell_env_include_only"),
+            _strings(fields.get("shell_env_exclude", []), "shell_env_exclude"),
+            dict(env_set),
+        ),
+        parsed_rules, group,
+    )
+
+
+def workspace_group(entries: dict[str, Any], groups: dict[str, Any], name: str) -> str | None:
+    local = _table(entries[name], CONFIG_FIELDS, name)
+    parent = local.get("worktree_parent")
+    if parent is not None:
+        if not isinstance(parent, str) or parent not in entries or parent == name:
+            raise ValueError(f"Некорректный родитель workspace: {name}")
+        if "group" in local:
+            raise ValueError(f"Worktree {name} наследует группу родителя")
+        local = _table(entries[parent], CONFIG_FIELDS, parent)
+        if local.get("worktree_parent") is not None:
+            raise ValueError(f"Worktree {name}: нужен основной зарегистрированный репозиторий")
+    group = local.get("group")
+    if group is not None and (not isinstance(group, str) or group not in groups):
+        raise ValueError(f"Неизвестная группа workspace: {name}")
+    return group
+
+
 @dataclass(frozen=True)
 class MultiConfig:
     path: Path
@@ -123,6 +246,8 @@ class MultiConfig:
     hot_reload: bool
     workspaces: dict[str, WorkspaceSpec]
     resources: dict[str, int] = field(default_factory=dict)
+    groups: tuple[str, ...] = ()
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, filename: Path, *, target_path: Path | None = None) -> MultiConfig:
@@ -130,7 +255,8 @@ class MultiConfig:
         path = target_path.resolve() if target_path is not None else source
         with source.open("rb") as stream:
             doc = tomllib.load(stream)
-        _table(doc, frozenset({"server", "defaults", "workspaces", "resources"}), "TOML")
+        _table(doc, frozenset({"server", "defaults", "workspaces", "resources", "groups", "mcp_servers"}), "TOML")
+        mcp_servers = parse_external(doc.get("mcp_servers", {}))
         resource_config = doc.get("resources", {})
         if not isinstance(resource_config, dict):
             raise ValueError("Некорректная таблица resources")
@@ -155,9 +281,18 @@ class MultiConfig:
         if type(hot) is not bool or server.get("lazy_init", True) is not True:
             raise ValueError("hot_reload должен быть boolean, lazy_init поддерживает только true")
         defaults = _table(doc.get("defaults", {}), CONFIG_FIELDS - {
-            "root", "description", "worktree_parent", "git_shared_write",
+            "root", "description", "group", "worktree_parent", "git_shared_write",
             "worktree_pool", "managed_worktree_git_write", "managed_worktree",
-        }, "defaults")
+        } - frozenset(EXTRA_FIELDS.values()), "defaults")
+        groups = doc.get("groups", {})
+        if not isinstance(groups, dict):
+            raise ValueError("Некорректная таблица groups")
+        for group, policy in groups.items():
+            if not NAME.fullmatch(group):
+                raise ValueError(f"Некорректное имя группы: {group}")
+            base = effective_workspace_fields(defaults, _table(policy, GROUP_FIELDS, group))
+            # Проверяем типы и синтаксис даже у пока неиспользуемой группы.
+            _parse_workspace(group, {**base, "root": str(path)}, resources)
         raw = doc.get("workspaces")
         if not isinstance(raw, dict) or not raw:
             raise ValueError("Нужен хотя бы один workspace")
@@ -165,69 +300,13 @@ class MultiConfig:
         for name, value in raw.items():
             if not NAME.fullmatch(name):
                 raise ValueError(f"Недопустимое имя workspace: {name}")
-            fields = {**defaults, **_table(value, CONFIG_FIELDS, name)}
-            root = _absolute(fields.get("root"))
-            description = fields.get("description", "")
-            mode = fields.get("permission_mode", "safe")
-            network = fields.get("allow_network", False)
-            mutation = fields.get("workspace_mutation", "unrestricted")
-            inherit = fields.get("shell_env_inherit", "core")
-            if (
-                not isinstance(description, str) or mode not in ("safe", "trusted")
-                or type(network) is not bool or mutation not in ("unrestricted", "structured-only")
-                or inherit not in ("core", "all", "none")
-            ):
-                raise ValueError(f"Некорректная политика workspace: {name}")
-            env_set = fields.get("shell_env_set", {})
-            if not isinstance(env_set, dict) or not all(isinstance(v, str) for v in env_set.values()):
-                raise ValueError(f"Некорректный shell_env_set: {name}")
-            rules = _table(fields.get("resource_rules", {}), frozenset(resources), f"{name}.resource_rules")
-            parsed_rules = {}
-            for resource, patterns in rules.items():
-                values = _strings(patterns, f"{name}.resource_rules.{resource}")
-                if not values or len(values) > 32 or any(len(pattern) > 512 for pattern in values):
-                    raise ValueError(f"Некорректные правила ресурса: {name}/{resource}")
-                try:
-                    for pattern in values:
-                        re.compile(pattern)
-                except re.error as exc:
-                    raise ValueError(f"Некорректное выражение ресурса: {name}/{resource}") from exc
-                parsed_rules[resource] = values
-            roots = tuple(str(_absolute(item)) for item in _strings(
-                fields.get("exec_write_roots", []), "exec_write_roots"
-            ))
-            read_roots = tuple(str(_absolute(item)) for item in _strings(
-                fields.get("exec_allow_roots", []), "exec_allow_roots"
-            ))
-            cross = fields.get("allow_cross_workspace_write", False)
-            parent = fields.get("worktree_parent")
-            shared = fields.get("git_shared_write", False)
-            pool = _absolute(fields["worktree_pool"]) if "worktree_pool" in fields else None
-            managed_write = fields.get("managed_worktree_git_write", False)
-            managed = fields.get("managed_worktree", False)
-            target_policy = fields.get("worktree_target_policy", "isolated")
-            if target_policy not in ("shared", "isolated", "inherit"):
-                raise ValueError(f"Некорректный worktree_target_policy: {name}")
-            if (type(managed_write) is not bool or type(managed) is not bool
-                or (pool is not None and parent is not None)
-                or (managed_write and (pool is None or mutation == "structured-only"))
-                or (managed and parent is None)):
-                raise ValueError(f"Некорректная политика managed worktree: {name}")
-            if (type(cross) is not bool or type(shared) is not bool
-                or (parent is not None and (not isinstance(parent, str) or not NAME.fullmatch(parent)))
-                or (shared and (parent is None or mutation == "structured-only"))):
-                raise ValueError(f"Некорректная политика worktree: {name}")
-            specs[name] = WorkspaceSpec(
-                root, description, mode, network, roots, read_roots, cross, parent, shared,
-                pool, managed_write, managed, target_policy,
-                WorkspaceMutationPolicy(mutation, _strings(fields.get("write_paths", []), "write_paths")),
-                ShellEnvPolicy(
-                    inherit,
-                    _strings(fields.get("shell_env_include_only", []), "shell_env_include_only"),
-                    _strings(fields.get("shell_env_exclude", []), "shell_env_exclude"),
-                    dict(env_set),
-                ),
-                parsed_rules,
+            local = _table(value, CONFIG_FIELDS, name)
+            group = workspace_group(raw, groups, name)
+            base = effective_workspace_fields(defaults, groups[group]) if group else defaults
+            fields = effective_workspace_fields(base, local)
+            specs[name] = _parse_workspace(
+                name, fields, resources, group=group,
+                dedup_roots=frozenset(local) | (frozenset(groups[group]) if group else frozenset()),
             )
         default = server.get("default_workspace", next(iter(specs)))
         if not isinstance(default, str) or default not in specs:
@@ -311,7 +390,7 @@ class MultiConfig:
                 for resource, patterns in spec.resource_rules.items():
                     inherited[resource] = tuple(dict.fromkeys((*inherited.get(resource, ()), *patterns)))
                 specs[name] = replace(spec, resource_rules=inherited)
-        return cls(path, host, port, default, hot, specs, resources)
+        return cls(path, host, port, default, hot, specs, resources, tuple(sorted(groups)), mcp_servers)
 
 
 def _git_path(root: Path, option: str) -> Path:
@@ -462,6 +541,7 @@ class MultiRuntime(Runtime):
         self._event_root = os.environ.get(f"{ENV_PREFIX}_EVENT_LOG_DIR")
         self._resources = ResourceCoordinator()
         self._resource_local = threading.local()
+        self._external = ExternalRegistry(config.mcp_servers)
 
     def _bind_resource_command(self, command: Any) -> None:
         # Вызывается в том же потоке, который запускает команду, после регистрации процесса.
@@ -510,6 +590,7 @@ class MultiRuntime(Runtime):
                 if runtime is not None:
                     runtime.close()
             self.config = candidate
+            self._external.update(candidate.mcp_servers)
             self._reload_error = None
         except (OSError, ValueError, RuntimeError) as exc:
             self._reload_error = str(exc)
@@ -611,6 +692,7 @@ class MultiRuntime(Runtime):
                 entries.append({"name": name, "state": state, "active_calls": calls,
                                 "active_commands": len(running), "starting_commands": starting,
                                 "policy_current": desired is not None and desired.workspaces.get(name) == spec,
+                                **({"group": spec.group} if spec.group else {}),
                                 **({"pending_action": pending} if pending else {})})
                 commands.extend(running)
                 paths.extend([str(spec.root), *spec.exec_write_roots])
@@ -618,7 +700,7 @@ class MultiRuntime(Runtime):
                     paths.append(str(spec.worktree_pool))
             payload = {"ok": True, "pid": os.getpid(), "landlock": landlock_status_payload(),
                        "workspaces": entries, "active_commands": len(commands),
-                       "resources": resource_status}
+                       "resources": resource_status, "groups": list(self.config.groups)}
             if self._reload_error or desired != self.config:
                 # Текст ошибки может включать значения TOML; не отдавать его в диагностике.
                 payload["configuration_pending"] = True
@@ -675,6 +757,7 @@ class MultiRuntime(Runtime):
                 "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
             },
         ])
+        tools.extend(external_tool_definitions())
         return {"tools": tools}
 
     def _instructions(self) -> str:
@@ -707,6 +790,18 @@ class MultiRuntime(Runtime):
         context: RequestContext | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        if name in EXTERNAL_TOOLS:
+            with self._lock:
+                if self._closed:
+                    raise JsonRpcError(-32603, "MCP завершает работу")
+                self._refresh()
+                self._active_calls += 1
+            try:
+                return self._external.execute(name, args)
+            finally:
+                with self._idle:
+                    self._active_calls -= 1
+                    self._idle.notify_all()
         if name in {"worktree_create", "worktree_remove"}:
             return self._worktree_action(name, args)
         with self._lock:
@@ -728,6 +823,7 @@ class MultiRuntime(Runtime):
                      **({"worktree_parent": spec.worktree_parent, "managed_worktree": spec.managed_worktree}
                         if spec.worktree_parent else {}),
                      **({"worktree_creation_enabled": True} if spec.worktree_pool else {}),
+                     **({"group": spec.group} if spec.group else {}),
                      **({"resource_groups": sorted(spec.resource_rules)} if spec.resource_rules else {}),
                      **({"state": "draining", "pending_action": "remove"} if key in self._pending_removals else {}),
                      **({"state": "draining", "pending_action": "update"} if key in self._pending_updates else {})}
@@ -874,4 +970,5 @@ class MultiRuntime(Runtime):
             self._runtimes.clear()
         for runtime in runtimes:
             runtime.close()
+        self._external.close()
         self.telemetry.finish()
